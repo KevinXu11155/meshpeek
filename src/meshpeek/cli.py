@@ -68,6 +68,11 @@ def _cmd_serve(args: argparse.Namespace) -> None:
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Content-Length", str(len(html)))
+                    if args.strict_csp:
+                        self.send_header(
+                            "Content-Security-Policy",
+                            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'self';",
+                        )
                     self.end_headers()
                     self.wfile.write(html)
                     return
@@ -172,6 +177,7 @@ def main(argv: list[str] | None = None) -> None:
     p_serve.add_argument("--port", type=int, default=8765)
     p_serve.add_argument("--quality", choices=("preview", "original"), default="preview")
     p_serve.add_argument("--data-dir", default=None)
+    p_serve.add_argument("--strict-csp", action="store_true", help="Enforce MCP-App-like strict CSP (blocks fetch(blob:)).")
     p_serve.add_argument("--verbose", action="store_true")
     p_serve.set_defaults(func=_cmd_serve)
 

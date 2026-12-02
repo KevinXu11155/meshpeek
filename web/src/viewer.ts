@@ -33,6 +33,101 @@ function getSharedDraco(): InThreadDracoLoader {
   return sharedDraco;
 }
 
+const WEBGL_FILTERS: Record<number, number> = {
+  9728: THREE.NearestFilter,
+  9729: THREE.LinearFilter,
+  9984: THREE.NearestMipmapNearestFilter,
+  9985: THREE.LinearMipmapNearestFilter,
+  9986: THREE.NearestMipmapLinearFilter,
+  9987: THREE.LinearMipmapLinearFilter,
+};
+
+const WEBGL_WRAPPINGS: Record<number, number> = {
+  33071: THREE.ClampToEdgeWrapping,
+  33648: THREE.MirroredRepeatWrapping,
+  10497: THREE.RepeatWrapping,
+};
+
+/**
+ * CSP-safe embedded GLB texture decoder plugin for Three.js GLTFLoader.
+ *
+ * Three.js's default ImageBitmapLoader calls `fetch('blob:...')`, which is silently
+ * blocked inside MCP App sandbox iframes (`Content-Security-Policy: default-src 'none'`),
+ * causing all embedded textures (baseColor, normal, emissive, ORM) to return null!
+ *
+ * This plugin decodes embedded bufferView Blobs directly via `createImageBitmap(blob)`
+ * (or `<img src="blob:...">` fallback) with ZERO `fetch()` calls.
+ */
+function registerCspSafeTextures(loader: GLTFLoader): void {
+  loader.register((parser: any) => ({
+    name: 'MESHPEEK_CSP_SAFE_TEXTURE',
+    loadTexture(textureIndex: number) {
+      const json = parser.json;
+      const textureDef = json.textures?.[textureIndex];
+      if (!textureDef) return null;
+      const sourceIndex =
+        textureDef.extensions?.EXT_texture_webp?.source ?? textureDef.source;
+      const sourceDef = json.images?.[sourceIndex];
+      if (!sourceDef || sourceDef.bufferView === undefined) return null;
+
+      const cacheKey = `mp_csp:${sourceIndex}:${textureDef.sampler ?? -1}`;
+      if (parser.textureCache[cacheKey]) {
+        return parser.textureCache[cacheKey];
+      }
+
+      const promise = parser
+        .getDependency('bufferView', sourceDef.bufferView)
+        .then(async (bufferView: ArrayBuffer) => {
+          const blob = new Blob([bufferView], {
+            type: sourceDef.mimeType || 'image/png',
+          });
+
+          let imageSource: ImageBitmap | HTMLImageElement;
+          try {
+            if (typeof createImageBitmap === 'function') {
+              imageSource = await createImageBitmap(blob);
+            } else {
+              throw new Error('no createImageBitmap');
+            }
+          } catch {
+            imageSource = await new Promise<HTMLImageElement>((resolve, reject) => {
+              const url = URL.createObjectURL(blob);
+              const img = new Image();
+              img.onload = () => {
+                URL.revokeObjectURL(url);
+                resolve(img);
+              };
+              img.onerror = (err) => {
+                URL.revokeObjectURL(url);
+                reject(err);
+              };
+              img.src = url;
+            });
+          }
+
+          const texture = new THREE.Texture(imageSource);
+          texture.flipY = false;
+          texture.name = textureDef.name || sourceDef.name || '';
+          const samplers = json.samplers || [];
+          const sampler = samplers[textureDef.sampler] || {};
+          texture.magFilter = (WEBGL_FILTERS[sampler.magFilter] || THREE.LinearFilter) as any;
+          texture.minFilter = (WEBGL_FILTERS[sampler.minFilter] || THREE.LinearMipmapLinearFilter) as any;
+          texture.wrapS = (WEBGL_WRAPPINGS[sampler.wrapS] || THREE.RepeatWrapping) as any;
+          texture.wrapT = (WEBGL_WRAPPINGS[sampler.wrapT] || THREE.RepeatWrapping) as any;
+          texture.generateMipmaps =
+            texture.minFilter !== THREE.NearestFilter &&
+            texture.minFilter !== THREE.LinearFilter;
+          texture.needsUpdate = true;
+          parser.associations.set(texture, { textures: textureIndex });
+          return texture;
+        });
+
+      parser.textureCache[cacheKey] = promise;
+      return promise;
+    },
+  }));
+}
+
 let sharedUvTex: THREE.CanvasTexture | null = null;
 function getUvCheckerTexture(): THREE.CanvasTexture {
   if (sharedUvTex) return sharedUvTex;
@@ -208,18 +303,17 @@ export class MeshViewport {
   private animPlaying = true;
   private shadingMode: ShadingMode = 'pbr';
 
-  // On-demand render scheduling (0% idle GPU!) + adaptive drag DPR
+  // On-demand RAF render scheduling (0% idle GPU, never renders synchronously in pointermove!)
   private rafId = 0;
   private activeFrames = 0;
   private isPointerDown = false;
-  private readonly settleDpr: number;
-  private hiDpiTimer: number | null = null;
+  private transmissiveMats: Array<{ mat: any; origTransmission: number; origTransparent: boolean; origOpacity: number }> = [];
+  private settleTimer: number | null = null;
   private resizeObserver: ResizeObserver;
   private onAnimTickCb: ((progress: number) => void) | null = null;
 
-  constructor(canvas: HTMLCanvasElement, maxDpr = 1.5) {
+  constructor(canvas: HTMLCanvasElement, maxDpr = 1.25) {
     this.canvas = canvas;
-    this.settleDpr = Math.min(window.devicePixelRatio || 1, maxDpr);
 
     this.renderer = new THREE.WebGLRenderer({
       canvas,
@@ -228,12 +322,11 @@ export class MeshViewport {
       preserveDrawingBuffer: false,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(this.settleDpr);
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     // Khronos PBR Neutral tone mapping preserves true red/green/velvet hues without ACES orange shift
     this.renderer.toneMapping = THREE.NeutralToneMapping;
     this.renderer.toneMappingExposure = 1.0;
-    // 16x cheaper KHR_materials_transmission (glass) pass so 100k-tri models stay 60fps
     this.renderer.transmissionResolutionScale = 0.25;
 
     this.scene = new THREE.Scene();
@@ -259,35 +352,27 @@ export class MeshViewport {
 
     this.controls = new OrbitControls(this.camera, canvas);
     this.controls.enableDamping = true;
-    this.controls.dampingFactor = 0.1;
+    this.controls.dampingFactor = 0.14;
     this.controls.target.set(0, 0.55, 0);
     this.controls.maxDistance = 40;
     this.controls.minDistance = 0.1;
 
     this.controls.addEventListener('start', () => {
       this.isPointerDown = true;
-      if (this.hiDpiTimer) {
-        window.clearTimeout(this.hiDpiTimer);
-        this.hiDpiTimer = null;
-      }
-      // Drop to 1.0 DPR while actively dragging for locked 60 FPS inside side panes
-      if (this.settleDpr > 1.05) {
-        this.renderer.setPixelRatio(1);
-      }
-      this.wake(16);
+      this.setDragMode(true);
+      this.wake(12);
     });
     this.controls.addEventListener('end', () => {
       this.isPointerDown = false;
-      this.wake(24);
-      if (this.settleDpr > 1.05) {
-        this.hiDpiTimer = window.setTimeout(() => {
-          this.renderer.setPixelRatio(this.settleDpr);
-          this.wake(2);
-        }, 180);
-      }
+      this.wake(18);
+      if (this.settleTimer) window.clearTimeout(this.settleTimer);
+      this.settleTimer = window.setTimeout(() => {
+        this.setDragMode(false);
+        this.wake(2);
+      }, 140);
     });
     this.controls.addEventListener('change', () => {
-      this.wake(12);
+      this.wake(6);
     });
 
     this.resizeObserver = new ResizeObserver(() => this.resize());
@@ -297,12 +382,33 @@ export class MeshViewport {
     this.resize();
   }
 
-  /** Sync camera pose from another viewport WITHOUT triggering damping feedback loops. */
-  public syncCameraFrom(other: MeshViewport): void {
+  /** Disable heavy 2-pass transmission rendering while actively dragging for locked 60 FPS. */
+  public setDragMode(dragging: boolean): void {
+    for (const entry of this.transmissiveMats) {
+      if (dragging) {
+        entry.mat.transmission = 0;
+        entry.mat.transparent = true;
+        entry.mat.opacity = 0.28;
+      } else {
+        entry.mat.transmission = entry.origTransmission;
+        entry.mat.transparent = entry.origTransparent;
+        entry.mat.opacity = entry.origOpacity;
+      }
+    }
+  }
+
+  /** Sync camera pose from another viewport via RAF (NEVER blocks pointermove synchronously!). */
+  public syncCameraFrom(other: MeshViewport, dragging: boolean): void {
+    this.setDragMode(dragging);
     this.camera.position.copy(other.camera.position);
     this.camera.quaternion.copy(other.camera.quaternion);
     this.controls.target.copy(other.controls.target);
-    this.renderer.render(this.scene, this.camera);
+    this.wake(2);
+  }
+
+  public setMaxDpr(maxDpr: number): void {
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
+    this.resize();
   }
 
   /** Wake the on-demand render loop for `frames` frames (or continuously while animating). */
@@ -471,6 +577,7 @@ export class MeshViewport {
 
     if (fmt === 'glb' || fmt === 'gltf') {
       const loader = new GLTFLoader();
+      registerCspSafeTextures(loader);
       loader.setMeshoptDecoder(MeshoptDecoder);
       loader.setDRACOLoader(getSharedDraco() as any);
       const gltf = await new Promise<any>((resolve, reject) => {
@@ -533,6 +640,8 @@ export class MeshViewport {
     let triangles = 0;
     let vertices = 0;
     let meshes = 0;
+    this.transmissiveMats = [];
+    const seenTrans = new Set<any>();
     wrapper.traverse((obj) => {
       if ((obj as THREE.Mesh).isMesh) {
         const mesh = obj as THREE.Mesh;
@@ -545,6 +654,18 @@ export class MeshViewport {
           triangles += Math.floor(pos.count / 3);
         }
         mesh.userData.__origMaterial = mesh.material;
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        for (const mat of mats) {
+          if (mat && (mat as any).transmission > 0 && !seenTrans.has(mat)) {
+            seenTrans.add(mat);
+            this.transmissiveMats.push({
+              mat,
+              origTransmission: (mat as any).transmission,
+              origTransparent: Boolean(mat.transparent),
+              origOpacity: mat.opacity,
+            });
+          }
+        }
       }
     });
 

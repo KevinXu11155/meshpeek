@@ -488,21 +488,51 @@ class MeshPeekApp {
   private ensureRightViewport(): MeshViewport {
     if (!this.rightView) {
       const rightCanvas = document.getElementById('canvas-right') as HTMLCanvasElement;
-      this.rightView = new MeshViewport(rightCanvas, 1.5);
+      this.rightView = new MeshViewport(rightCanvas, 1.0);
       this.rightView.setGridVisible(this.gridVisible);
       this.rightView.setBackdrop(BACKDROPS[this.backdropIdx]);
       this.rightView.applyShading(this.shading);
 
+      let leftDragging = false;
+      let rightDragging = false;
+
+      this.leftView.controls.addEventListener('start', () => {
+        leftDragging = true;
+        this.rightView?.setDragMode(true);
+      });
+      this.leftView.controls.addEventListener('end', () => {
+        leftDragging = false;
+        window.setTimeout(() => {
+          if (!leftDragging && !rightDragging) {
+            this.rightView?.setDragMode(false);
+            this.rightView?.wake(2);
+          }
+        }, 150);
+      });
+      this.rightView.controls.addEventListener('start', () => {
+        rightDragging = true;
+        this.leftView.setDragMode(true);
+      });
+      this.rightView.controls.addEventListener('end', () => {
+        rightDragging = false;
+        window.setTimeout(() => {
+          if (!leftDragging && !rightDragging) {
+            this.leftView.setDragMode(false);
+            this.leftView.wake(2);
+          }
+        }, 150);
+      });
+
       this.leftView.controls.addEventListener('change', () => {
         if (this.isSyncingCam || !this.rightView || this.paneRight.classList.contains('hidden')) return;
         this.isSyncingCam = true;
-        this.rightView.syncCameraFrom(this.leftView);
+        this.rightView.syncCameraFrom(this.leftView, leftDragging);
         this.isSyncingCam = false;
       });
       this.rightView.controls.addEventListener('change', () => {
         if (this.isSyncingCam || !this.rightView || this.paneRight.classList.contains('hidden')) return;
         this.isSyncingCam = true;
-        this.leftView.syncCameraFrom(this.rightView);
+        this.leftView.syncCameraFrom(this.rightView, rightDragging);
         this.isSyncingCam = false;
       });
     }
@@ -521,7 +551,8 @@ class MeshPeekApp {
       this.paneRight.classList.remove('hidden');
       this.labelLeft.classList.remove('hidden');
       const rv = this.ensureRightViewport();
-      this.leftView.resize();
+      // Cap both canvases to 1.0 DPR during dual-pane compare to keep 450k+ tris silky smooth
+      this.leftView.setMaxDpr(1.0);
       rv.resize();
       // Reframe left to match narrower split-pane aspect ratio cleanly
       this.leftView.frameModel();
@@ -550,7 +581,7 @@ class MeshPeekApp {
     this.paneRight.classList.add('hidden');
     this.labelLeft.classList.add('hidden');
     this.rightView?.clearModel();
-    this.leftView.resize();
+    this.leftView.setMaxDpr(1.25);
     this.leftView.frameModel();
   }
 
