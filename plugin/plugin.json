@@ -1,0 +1,14 @@
+{
+  "name": "meshpeek",
+  "displayName": "MeshPeek 3D",
+  "version": "0.1.0",
+  "author": "KevinXu11155",
+  "repository": "https://github.com/KevinXu11155/meshpeek",
+  "description": "Instant remote 3D mesh viewer (.glb/.obj/.ply/.stl) inside Antigravity via MCP Apps — progressive preview transcoding for multi-10MB GLBs, live hot-reload, side-by-side compare, and viewport capture back to the agent.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open MeshPeek to browse all 3D models in this workspace",
+    "Peek at output.glb in the 3D viewer",
+    "Compare v1.glb and v2.glb side by side in MeshPeek"
+  ]
+}

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Locate meshpeek executable: prefer MESHPEEK_BIN, then local repo .venv, then PATH, then python3 -m
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [[ -n "${MESHPEEK_BIN:-}" && -x "${MESHPEEK_BIN}" ]]; then
+  exec "${MESHPEEK_BIN}" mcp "$@"
+elif [[ -x "${SCRIPT_DIR}/../../.venv/bin/meshpeek" ]]; then
+  exec "${SCRIPT_DIR}/../../.venv/bin/meshpeek" mcp "$@"
+elif command -v meshpeek >/dev/null 2>&1; then
+  exec meshpeek mcp "$@"
+else
+  exec python3 -m meshpeek.cli mcp "$@"
+fi

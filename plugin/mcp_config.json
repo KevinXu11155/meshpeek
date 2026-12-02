@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "viewer": {
+      "command": "bash",
+      "args": [
+        "${PLUGIN_ROOT}/bin/meshpeek-mcp",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ]
+    }
+  }
+}
