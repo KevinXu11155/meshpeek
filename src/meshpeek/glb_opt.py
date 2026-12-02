@@ -11,6 +11,7 @@ import io
 import json
 import math
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -303,9 +304,9 @@ def optimize_glb_for_preview(
     src_path: str | Path,
     dst_path: str | Path,
     *,
-    max_tex_size: int = 1024,
-    jpeg_quality: int = 84,
-    normal_quality: int = 92,
+    max_tex_size: int = 768,
+    jpeg_quality: int = 78,
+    normal_quality: int = 88,
     min_savings_ratio: float = 0.08,
 ) -> dict[str, Any]:
     """Create a fast-loading preview GLB by downscaling & re-encoding embedded textures.
@@ -377,6 +378,7 @@ def optimize_glb_for_preview(
         if isinstance(bv_idx, int) and 0 <= bv_idx < len(buffer_views):
             bv_to_images.setdefault(bv_idx, []).append(idx)
 
+    jobs: list[tuple[int, list[int], bytes, bool]] = []
     for bv_idx, img_indices in bv_to_images.items():
         if bv_idx in non_image_bvs:
             continue
@@ -388,8 +390,11 @@ def optimize_glb_for_preview(
         old_bytes = bin_chunk[boff : boff + blen]
         if not old_bytes:
             continue
-
         is_normal = any(i in normal_imgs for i in img_indices)
+        jobs.append((bv_idx, img_indices, old_bytes, is_normal))
+
+    def _run_job(job: tuple[int, list[int], bytes, bool]) -> tuple[int, list[int], int, tuple[bytes, str] | None]:
+        bv_idx, img_indices, old_bytes, is_normal = job
         res = _transcode_image(
             old_bytes,
             max_dim=max_tex_size,
@@ -397,10 +402,19 @@ def optimize_glb_for_preview(
             is_normal=is_normal,
             normal_quality=normal_quality,
         )
+        return bv_idx, img_indices, len(old_bytes), res
+
+    if len(jobs) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(jobs))) as pool:
+            results = list(pool.map(_run_job, jobs))
+    else:
+        results = [_run_job(j) for j in jobs]
+
+    for bv_idx, img_indices, old_len, res in results:
         if res is None:
             continue
         new_bytes, new_mime = res
-        if len(new_bytes) < len(old_bytes):
+        if len(new_bytes) < old_len:
             bv_replacements[bv_idx] = new_bytes
             for i in img_indices:
                 img_mime_updates[i] = new_mime

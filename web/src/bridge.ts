@@ -59,6 +59,8 @@ export interface PrepareResponse {
   compression: 'gzip';
   chunk_size: number;
   num_chunks: number;
+  first_chunk_b64?: string;
+  first_chunk_bytes?: number;
   optimization: {
     optimized: boolean;
     original_bytes: number;
@@ -95,9 +97,23 @@ export interface ToolPayload {
 }
 
 function decodeBase64ToBytes(b64: string): Uint8Array {
+  // Use native ES2025 Uint8Array.fromBase64 when available (10x faster, zero JS loop)
+  const anyU8 = Uint8Array as any;
+  if (typeof anyU8.fromBase64 === 'function') {
+    return anyU8.fromBase64(b64);
+  }
   const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) {
+  const len = bin.length;
+  const out = new Uint8Array(len);
+  let i = 0;
+  const end4 = len - 3;
+  for (; i < end4; i += 4) {
+    out[i] = bin.charCodeAt(i);
+    out[i + 1] = bin.charCodeAt(i + 1);
+    out[i + 2] = bin.charCodeAt(i + 2);
+    out[i + 3] = bin.charCodeAt(i + 3);
+  }
+  for (; i < len; i++) {
     out[i] = bin.charCodeAt(i);
   }
   return out;
@@ -134,27 +150,30 @@ export class MeshPeekBridge {
   public canUpdateModelContext = false;
   private app: App | null = null;
   private onPayloadCb: ((payload: ToolPayload) => void) | null = null;
+  private onPendingCb: ((label: string) => void) | null = null;
 
   public onPayload(cb: (payload: ToolPayload) => void): void {
     this.onPayloadCb = cb;
+  }
+
+  public onPending(cb: (label: string) => void): void {
+    this.onPendingCb = cb;
   }
 
   public async connect(): Promise<ToolPayload | null> {
     const insideIframe = window.parent !== window;
     if (insideIframe) {
       try {
-        const app = new App({ name: 'MeshPeek', version: '0.1.0' }, {});
+        const app = new App({ name: 'MeshPeek', version: '0.2.0' }, {});
         this.app = app;
 
+        // Only show lightweight pending spinner on ontoolinput — NEVER double-load!
+        // Actual streaming begins once ontoolresult arrives with resolved paths.
         app.ontoolinput = ({ arguments: args }: any) => {
-          if (args && (args.path || args.root_dir)) {
-            this.onPayloadCb?.({
-              mode: args.compare_path ? 'compare' : args.path ? 'single' : 'browser',
-              path: args.path || '',
-              compare_path: args.compare_path || '',
-              root: args.root_dir || '',
-              quality: args.quality === 'original' ? 'original' : 'preview',
-            });
+          const p = args?.path || args?.root_dir || '';
+          if (p) {
+            const name = String(p).split('/').pop() || String(p);
+            this.onPendingCb?.(`Opening ${name}…`);
           }
         };
 
@@ -170,7 +189,6 @@ export class MeshPeekBridge {
           if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
         };
 
-        // Guard connect() with a short timeout so standalone browsers fall back smoothly.
         await Promise.race([
           app.connect(),
           new Promise((_, reject) => setTimeout(() => reject(new Error('MCP host timeout')), 2500)),
@@ -250,40 +268,57 @@ export class MeshPeekBridge {
   public async fetchMeshBytes(
     prep: PrepareResponse,
     onProgress?: (loadedBytes: number, totalBytes: number, doneChunks: number, totalChunks: number) => void,
+    isCancelled?: () => boolean,
   ): Promise<ArrayBuffer> {
     if (!this.isMcpHost) {
-      // Fast direct binary HTTP download (browser auto-decompresses Content-Encoding: gzip!)
       const resp = await fetch(`/api/raw?blob_id=${encodeURIComponent(prep.blob_id)}`);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       onProgress?.(prep.compressed_bytes, prep.compressed_bytes, 1, 1);
       return resp.arrayBuffer();
     }
 
-    // MCP App mode: 4-way parallel chunked streaming (strictly respects host 4-in-flight cap!)
     const totalChunks = prep.num_chunks;
     const parts: Uint8Array[] = new Array(totalChunks);
     let nextIdx = 0;
     let doneChunks = 0;
     let loadedBytes = 0;
 
-    const workerCount = Math.min(4, totalChunks);
-    const workers = Array.from({ length: workerCount }, async () => {
-      while (true) {
-        const idx = nextIdx++;
-        if (idx >= totalChunks) break;
-        const chunk = await this.callTool<{ data_b64: string; byte_length: number }>(
-          'app_get_chunk',
-          { blob_id: prep.blob_id, chunk_index: idx },
-        );
-        const bytes = decodeBase64ToBytes(chunk.data_b64);
-        parts[idx] = bytes;
-        doneChunks += 1;
-        loadedBytes += bytes.byteLength;
-        onProgress?.(loadedBytes, prep.compressed_bytes, doneChunks, totalChunks);
-      }
-    });
+    // Fast path: chunk 0 was already inlined in app_prepare_mesh!
+    if (prep.first_chunk_b64) {
+      const c0 = decodeBase64ToBytes(prep.first_chunk_b64);
+      parts[0] = c0;
+      nextIdx = 1;
+      doneChunks = 1;
+      loadedBytes = c0.byteLength;
+      onProgress?.(loadedBytes, prep.compressed_bytes, doneChunks, totalChunks);
+    }
 
-    await Promise.all(workers);
+    if (nextIdx < totalChunks) {
+      const remaining = totalChunks - nextIdx;
+      const workerCount = Math.min(4, remaining);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (true) {
+          if (isCancelled?.()) return;
+          const idx = nextIdx++;
+          if (idx >= totalChunks) break;
+          const chunk = await this.callTool<{ data_b64: string; byte_length: number }>(
+            'app_get_chunk',
+            { blob_id: prep.blob_id, chunk_index: idx },
+          );
+          if (isCancelled?.()) return;
+          const bytes = decodeBase64ToBytes(chunk.data_b64);
+          parts[idx] = bytes;
+          doneChunks += 1;
+          loadedBytes += bytes.byteLength;
+          onProgress?.(loadedBytes, prep.compressed_bytes, doneChunks, totalChunks);
+        }
+      });
+      await Promise.all(workers);
+    }
+
+    if (isCancelled?.()) {
+      throw new Error('Cancelled');
+    }
 
     const totalLen = parts.reduce((acc, p) => acc + p.byteLength, 0);
     const merged = new Uint8Array(totalLen);

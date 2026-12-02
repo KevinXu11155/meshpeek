@@ -19,8 +19,8 @@ from meshpeek.glb_opt import (
     optimize_glb_for_preview,
 )
 
-# 384 KiB raw chunk -> ~512 KiB base64 JSON payload (well under MCP 1 MiB cap)
-DEFAULT_CHUNK_SIZE = 384 * 1024
+# 576 KiB raw chunk -> ~768 KiB base64 JSON payload (fewer MCP round-trips, safely under 1 MiB)
+DEFAULT_CHUNK_SIZE = 576 * 1024
 SKIP_DIRS = {
     ".git",
     ".hg",
@@ -180,8 +180,9 @@ class MeshStore:
         if gz_file.is_file() and gz_file.stat().st_size > 0:
             return gz_file.stat().st_size
         tmp = gz_file.with_suffix(".gz.tmp")
-        with src_file.open("rb") as f_in, gzip.open(tmp, "wb", compresslevel=5) as f_out:
-            shutil.copyfileobj(f_in, f_out, length=256 * 1024)
+        # compresslevel=1 is ~4-5x faster on multi-10MB GLBs with nearly identical wire size
+        with src_file.open("rb") as f_in, gzip.open(tmp, "wb", compresslevel=1) as f_out:
+            shutil.copyfileobj(f_in, f_out, length=512 * 1024)
         tmp.replace(gz_file)
         return gz_file.stat().st_size
 
@@ -190,7 +191,8 @@ class MeshStore:
         path: str,
         *,
         quality: str = "preview",
-        max_tex_size: int = 1024,
+        max_tex_size: int = 768,
+        inline_first_chunk: bool = True,
     ) -> dict[str, Any]:
         """Inspect, optionally build a cached fast-preview GLB, gzip-pack, and register chunks."""
         p = self.resolve_path(path)
@@ -259,6 +261,16 @@ class MeshStore:
         )
         self._blobs[blob_id] = entry
 
+        # Inline chunk 0 right inside prepare_mesh to eliminate an entire MCP RTT
+        # (and deliver small/medium meshes in 1 single RPC call!)
+        first_chunk_b64 = ""
+        first_chunk_bytes = 0
+        if inline_first_chunk and compressed_bytes > 0:
+            with gz_path.open("rb") as f_gz:
+                c0 = f_gz.read(self.chunk_size)
+            first_chunk_bytes = len(c0)
+            first_chunk_b64 = base64.b64encode(c0).decode("ascii")
+
         return {
             "blob_id": blob_id,
             "path": str(p),
@@ -273,6 +285,8 @@ class MeshStore:
             "compression": "gzip",
             "chunk_size": self.chunk_size,
             "num_chunks": num_chunks,
+            "first_chunk_b64": first_chunk_b64,
+            "first_chunk_bytes": first_chunk_bytes,
             "optimization": opt_summary,
             "metadata": meta.to_dict(),
         }

@@ -5,7 +5,7 @@ import {
   PrepareResponse,
   ToolPayload,
 } from './bridge';
-import { MeshViewport, ShadingMode } from './viewer';
+import { MeshViewport, ShadingMode, StudioBackdrop } from './viewer';
 
 function humanBytes(n: number): string {
   let v = n;
@@ -18,14 +18,36 @@ function humanBytes(n: number): string {
   return idx === 0 ? `${Math.round(v)} B` : `${v.toFixed(1)} ${units[idx]}`;
 }
 
+function compactCount(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
+
+interface CachedMeshBlob {
+  prep: PrepareResponse;
+  buffer: ArrayBuffer;
+}
+
+const BACKDROPS: StudioBackdrop[] = ['obsidian', 'gallery', 'neutral'];
+
 class MeshPeekApp {
   private readonly bridge = new MeshPeekBridge();
   private readonly leftView: MeshViewport;
   private rightView: MeshViewport | null = null;
   private isSyncingCam = false;
 
+  // In-memory LRU cache (keyed by path|mtime|quality) for 0ms re-open
+  private readonly memCache = new Map<string, CachedMeshBlob>();
+  private readonly maxCacheEntries = 4;
+
+  // Load cancellation counters (prevent duplicate / out-of-order loads)
+  private primarySeq = 0;
+  private compareSeq = 0;
+
   private currentDir = '';
   private parentDir = '';
+  private dirLoaded = false;
   private allItems: MeshListItem[] = [];
 
   private activePath = '';
@@ -35,13 +57,14 @@ class MeshPeekApp {
 
   private comparePath = '';
   private watchEnabled = true;
-  private watchTimer: number | null = null;
   private gridVisible = true;
+  private backdropIdx = 0;
   private shading: ShadingMode = 'pbr';
 
-  // DOM elements
-  private readonly drawer = document.getElementById('drawer')!;
-  private readonly btnDrawer = document.getElementById('btn-drawer')!;
+  // DOM
+  private readonly btnFiles = document.getElementById('btn-files')!;
+  private readonly btnEmptyBrowse = document.getElementById('btn-empty-browse')!;
+  private readonly filePopover = document.getElementById('file-popover')!;
   private readonly dirInput = document.getElementById('dir-input') as HTMLInputElement;
   private readonly filterInput = document.getElementById('filter-input') as HTMLInputElement;
   private readonly btnUp = document.getElementById('btn-up')!;
@@ -49,12 +72,14 @@ class MeshPeekApp {
   private readonly fileListEl = document.getElementById('file-list')!;
 
   private readonly meshTitleEl = document.getElementById('mesh-title')!;
-  private readonly qualityBadgeEl = document.getElementById('quality-badge')!;
   private readonly btnOriginal = document.getElementById('btn-original')!;
+  private readonly qualityLabelEl = document.getElementById('quality-label')!;
+  private readonly qualityActionEl = document.getElementById('quality-action')!;
   private readonly shadingGroup = document.getElementById('shading-group')!;
 
   private readonly btnWatch = document.getElementById('btn-watch')!;
   private readonly btnRefresh = document.getElementById('btn-refresh')!;
+  private readonly btnBackdrop = document.getElementById('btn-backdrop')!;
   private readonly btnGrid = document.getElementById('btn-grid')!;
   private readonly btnReset = document.getElementById('btn-reset')!;
   private readonly btnCapture = document.getElementById('btn-capture')!;
@@ -65,11 +90,11 @@ class MeshPeekApp {
   private readonly labelRight = document.getElementById('label-right')!;
   private readonly btnCloseCompare = document.getElementById('btn-close-compare')!;
 
-  private readonly progressOverlay = document.getElementById('progress-overlay')!;
+  private readonly progressPill = document.getElementById('progress-pill')!;
   private readonly progressText = document.getElementById('progress-text')!;
   private readonly progressFill = document.getElementById('progress-fill')!;
   private readonly toastEl = document.getElementById('toast')!;
-  private readonly statsText = document.getElementById('stats-text')!;
+  private readonly statsPill = document.getElementById('stats-pill')!;
 
   private readonly animBar = document.getElementById('anim-bar')!;
   private readonly btnAnimPlay = document.getElementById('btn-anim-play')!;
@@ -80,7 +105,7 @@ class MeshPeekApp {
 
   constructor() {
     const leftCanvas = document.getElementById('canvas-left') as HTMLCanvasElement;
-    this.leftView = new MeshViewport(leftCanvas);
+    this.leftView = new MeshViewport(leftCanvas, 1.75);
     this.leftView.setOnAnimTick((frac) => {
       if (document.activeElement !== this.animScrub) {
         this.animScrub.value = frac.toFixed(3);
@@ -89,28 +114,64 @@ class MeshPeekApp {
 
     this.bindEvents();
     this.startWatchLoop();
-    this.init();
+    void this.init();
+  }
+
+  private putCache(key: string, entry: CachedMeshBlob): void {
+    if (this.memCache.has(key)) this.memCache.delete(key);
+    this.memCache.set(key, entry);
+    while (this.memCache.size > this.maxCacheEntries) {
+      const oldest = this.memCache.keys().next().value;
+      if (oldest) this.memCache.delete(oldest);
+    }
+  }
+
+  private findCached(path: string, quality: 'preview' | 'original', mtime?: number): CachedMeshBlob | null {
+    if (mtime) {
+      return this.memCache.get(`${path}|${mtime}|${quality}`) || null;
+    }
+    return null;
+  }
+
+  private togglePopover(open?: boolean): void {
+    const shouldOpen = open !== undefined ? open : this.filePopover.classList.contains('hidden');
+    this.filePopover.classList.toggle('hidden', !shouldOpen);
+    if (shouldOpen && !this.dirLoaded) {
+      void this.loadDirectory(this.currentDir);
+    }
   }
 
   private bindEvents(): void {
-    this.btnDrawer.addEventListener('click', () => {
-      this.drawer.classList.toggle('collapsed');
-      setTimeout(() => {
-        this.leftView.resize();
-        this.rightView?.resize();
-      }, 20);
+    this.btnFiles.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.togglePopover();
+    });
+
+    this.btnEmptyBrowse.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.togglePopover(true);
+    });
+
+    document.addEventListener('click', (e) => {
+      if (
+        !this.filePopover.classList.contains('hidden') &&
+        !this.filePopover.contains(e.target as Node) &&
+        !this.btnFiles.contains(e.target as Node)
+      ) {
+        this.togglePopover(false);
+      }
     });
 
     this.btnUp.addEventListener('click', () => {
-      if (this.parentDir) this.loadDirectory(this.parentDir);
+      if (this.parentDir) void this.loadDirectory(this.parentDir);
     });
 
     this.btnScan.addEventListener('click', () => {
-      this.loadDirectory(this.dirInput.value.trim());
+      void this.loadDirectory(this.dirInput.value.trim());
     });
 
     this.dirInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') this.loadDirectory(this.dirInput.value.trim());
+      if (e.key === 'Enter') void this.loadDirectory(this.dirInput.value.trim());
     });
 
     this.filterInput.addEventListener('input', () => this.renderFileList());
@@ -128,21 +189,37 @@ class MeshPeekApp {
     });
 
     this.btnOriginal.addEventListener('click', () => {
-      if (this.activePath) {
-        this.loadPrimaryMesh(this.activePath, 'original', true);
+      if (this.activePath && this.activeQuality === 'preview') {
+        void this.loadPrimaryMesh(this.activePath, 'original', true);
       }
     });
 
     this.btnWatch.addEventListener('click', () => {
       this.watchEnabled = !this.watchEnabled;
       this.btnWatch.classList.toggle('active', this.watchEnabled);
-      this.showToast(this.watchEnabled ? 'Live hot-reload enabled' : 'Live hot-reload paused');
+      this.showToast(this.watchEnabled ? 'Live hot-reload on' : 'Live hot-reload paused');
     });
 
     this.btnRefresh.addEventListener('click', () => {
       if (this.activePath) {
-        this.loadPrimaryMesh(this.activePath, this.activeQuality, true);
+        // Force bypass cache on manual refresh
+        this.memCache.clear();
+        void this.loadPrimaryMesh(this.activePath, this.activeQuality, true);
       }
+    });
+
+    this.btnBackdrop.addEventListener('click', () => {
+      this.backdropIdx = (this.backdropIdx + 1) % BACKDROPS.length;
+      const bd = BACKDROPS[this.backdropIdx];
+      document.body.dataset.backdrop = bd;
+      this.leftView.setBackdrop(bd);
+      this.rightView?.setBackdrop(bd);
+      const labels: Record<StudioBackdrop, string> = {
+        obsidian: 'Obsidian Studio',
+        gallery: 'Gallery Light',
+        neutral: 'Neutral Gray',
+      };
+      this.showToast(`Backdrop: ${labels[bd]}`, 1500);
     });
 
     this.btnGrid.addEventListener('click', () => {
@@ -158,8 +235,7 @@ class MeshPeekApp {
     });
 
     this.btnCloseCompare.addEventListener('click', () => this.closeCompare());
-
-    this.btnCapture.addEventListener('click', () => this.handleCapture());
+    this.btnCapture.addEventListener('click', () => void this.handleCapture());
 
     this.btnAnimPlay.addEventListener('click', () => {
       const playing = this.leftView.toggleAnimation();
@@ -181,23 +257,29 @@ class MeshPeekApp {
       if (e.key.toLowerCase() === 'r') {
         this.leftView.resetCamera();
         this.rightView?.resetCamera();
+      } else if (e.key === 'Escape') {
+        this.togglePopover(false);
       }
     });
   }
 
   private async init(): Promise<void> {
+    this.bridge.onPending((label) => {
+      this.setProgress(true, label, 8);
+    });
     this.bridge.onPayload((payload) => {
       void this.handlePayload(payload);
     });
+
     const initPayload = await this.bridge.connect();
     if (initPayload) {
       await this.handlePayload(initPayload);
     } else if (!this.activePath) {
-      // If opened empty (e.g. global sidebar launch), load default folder listing
+      // Opened directly from sidebar with empty args
       try {
         await this.loadDirectory('');
       } catch {
-        // Wait for tool payload
+        // Wait for tool result
       }
     }
   }
@@ -205,24 +287,22 @@ class MeshPeekApp {
   private async handlePayload(payload: ToolPayload): Promise<void> {
     if (payload.listing) {
       this.applyListing(payload.listing);
-    } else if (payload.root && payload.root !== this.currentDir) {
-      void this.loadDirectory(payload.root);
+    } else if (payload.root) {
+      this.currentDir = payload.root;
+      this.dirInput.value = payload.root;
+      this.dirLoaded = false;
     }
 
     if (payload.path) {
-      // Collapse drawer automatically on narrow inline frames when a single file is opened
-      if (window.innerWidth < 820 && !this.drawer.classList.contains('collapsed')) {
-        this.drawer.classList.add('collapsed');
-      }
+      this.togglePopover(false);
       const sameFile = payload.path === this.activePath;
-      await this.loadPrimaryMesh(
-        payload.path,
-        payload.quality || 'preview',
-        sameFile,
-      );
+      // Load primary mesh FIRST using 100% of the 4 MCP RPC slots
+      await this.loadPrimaryMesh(payload.path, payload.quality || 'preview', sameFile);
       if (payload.compare_path) {
         await this.loadCompareMesh(payload.compare_path);
       }
+    } else if (payload.mode === 'browser') {
+      this.togglePopover(true);
     }
   }
 
@@ -239,6 +319,7 @@ class MeshPeekApp {
     this.currentDir = listing.root;
     this.parentDir = listing.parent;
     this.dirInput.value = listing.root;
+    this.dirLoaded = true;
     this.allItems = listing.items || [];
     this.renderFileList();
   }
@@ -252,7 +333,7 @@ class MeshPeekApp {
       : this.allItems;
 
     if (filtered.length === 0) {
-      this.fileListEl.innerHTML = `<div class="empty-hint">No .glb / .obj / .ply / .stl files found</div>`;
+      this.fileListEl.innerHTML = `<div class="empty-hint">No 3D meshes found</div>`;
       return;
     }
 
@@ -270,9 +351,11 @@ class MeshPeekApp {
       row.addEventListener('click', (e) => {
         if ((e.target as HTMLElement).classList.contains('vs-btn')) {
           e.stopPropagation();
+          this.togglePopover(false);
           void this.loadCompareMesh(item.path);
           return;
         }
+        this.togglePopover(false);
         void this.loadPrimaryMesh(item.path, 'preview', false);
       });
       this.fileListEl.appendChild(row);
@@ -280,14 +363,14 @@ class MeshPeekApp {
   }
 
   private setProgress(visible: boolean, text = '', pct = 0): void {
-    this.progressOverlay.classList.toggle('hidden', !visible);
+    this.progressPill.classList.toggle('hidden', !visible);
     if (visible) {
       this.progressText.textContent = text;
-      this.progressFill.style.width = `${Math.max(4, Math.min(100, pct))}%`;
+      this.progressFill.style.width = `${Math.max(5, Math.min(100, pct))}%`;
     }
   }
 
-  private showToast(msg: string, duration = 2600): void {
+  private showToast(msg: string, duration = 2200): void {
     this.toastEl.textContent = msg;
     this.toastEl.classList.remove('hidden');
     if (this.toastTimer) window.clearTimeout(this.toastTimer);
@@ -296,27 +379,58 @@ class MeshPeekApp {
     }, duration);
   }
 
+  private async fetchOrCache(
+    path: string,
+    quality: 'preview' | 'original',
+    isCancelled: () => boolean,
+    labelPrefix = '',
+  ): Promise<{ prep: PrepareResponse; buffer: ArrayBuffer; cacheHit: boolean }> {
+    const shortName = path.split('/').pop() || path;
+    this.setProgress(true, `${labelPrefix}${shortName}…`, 12);
+
+    const prep = await this.bridge.prepareMesh(path, quality);
+    if (isCancelled()) throw new Error('Cancelled');
+
+    const cacheKey = `${prep.path}|${prep.metadata.mtime_ns}|${prep.effective_quality}`;
+    const cached = this.findCached(prep.path, prep.effective_quality, prep.metadata.mtime_ns);
+    if (cached) {
+      return { prep: cached.prep, buffer: cached.buffer, cacheHit: true };
+    }
+
+    const buffer = await this.bridge.fetchMeshBytes(
+      prep,
+      (loaded, total, done, count) => {
+        const pct = 18 + (loaded / Math.max(total, 1)) * 72;
+        this.setProgress(
+          true,
+          `${labelPrefix}${prep.name} · ${done}/${count}`,
+          pct,
+        );
+      },
+      isCancelled,
+    );
+    if (isCancelled()) throw new Error('Cancelled');
+
+    this.putCache(cacheKey, { prep, buffer });
+    return { prep, buffer, cacheHit: false };
+  }
+
   private async loadPrimaryMesh(
     path: string,
     quality: 'preview' | 'original',
     preserveCamera: boolean,
   ): Promise<void> {
+    const seq = ++this.primarySeq;
+    const isCancelled = () => seq !== this.primarySeq;
+
     try {
-      this.setProgress(true, `Preparing ${path.split('/').pop()}…`, 10);
       const t0 = performance.now();
-      const prep = await this.bridge.prepareMesh(path, quality);
+      const { prep, buffer, cacheHit } = await this.fetchOrCache(path, quality, isCancelled);
+      if (isCancelled()) return;
 
-      const bytes = await this.bridge.fetchMeshBytes(prep, (loaded, total, done, count) => {
-        const pct = 15 + (loaded / Math.max(total, 1)) * 75;
-        this.setProgress(
-          true,
-          `Streaming ${prep.name} (${done}/${count} · ${humanBytes(loaded)} / ${humanBytes(total)})`,
-          pct,
-        );
-      });
-
-      this.setProgress(true, `Decoding ${prep.name} on GPU…`, 95);
-      const stats = await this.leftView.loadFromArrayBuffer(bytes, prep.format, preserveCamera);
+      this.setProgress(true, `Rendering ${prep.name}…`, 94);
+      const stats = await this.leftView.loadFromArrayBuffer(buffer.slice(0), prep.format, preserveCamera);
+      if (isCancelled()) return;
       const elapsedMs = Math.round(performance.now() - t0);
 
       this.activePath = prep.path;
@@ -330,30 +444,28 @@ class MeshPeekApp {
       this.labelLeft.textContent = prep.name;
       this.labelLeft.classList.toggle('hidden', !this.comparePath);
 
-      // Update quality badge & original button
-      this.qualityBadgeEl.classList.remove('hidden');
+      // Sleek combined quality pill
+      this.btnOriginal.classList.remove('hidden');
       if (prep.effective_quality === 'preview' && prep.optimization.optimized) {
-        this.qualityBadgeEl.textContent = `Preview ${humanBytes(prep.raw_bytes)} (-${prep.optimization.savings_pct}%)`;
-        this.btnOriginal.classList.remove('hidden');
-        this.btnOriginal.textContent = `Load Original (${humanBytes(prep.original_bytes)})`;
+        this.btnOriginal.classList.remove('is-original');
+        this.qualityLabelEl.textContent = `Preview ${humanBytes(prep.raw_bytes)}`;
+        this.qualityActionEl.textContent = `↗ ${humanBytes(prep.original_bytes)}`;
+        this.qualityActionEl.classList.remove('hidden');
+        this.btnOriginal.querySelector('.quality-sep')?.classList.remove('hidden');
       } else {
-        this.qualityBadgeEl.textContent = `Original ${humanBytes(prep.original_bytes)}`;
-        this.btnOriginal.classList.add('hidden');
+        this.btnOriginal.classList.add('is-original');
+        this.qualityLabelEl.textContent = `Original ${humanBytes(prep.original_bytes)}`;
+        this.qualityActionEl.classList.add('hidden');
+        this.btnOriginal.querySelector('.quality-sep')?.classList.add('hidden');
       }
 
-      // Status stats
-      const parts = [
-        `${stats.triangles.toLocaleString()} tris`,
-        `${stats.vertices.toLocaleString()} verts`,
-        `${stats.meshes} meshes`,
-      ];
-      if (prep.metadata.images_count > 0) {
-        parts.push(`${prep.metadata.images_count} textures (max ${prep.metadata.max_texture_dim}px)`);
-      }
-      parts.push(`wire ${humanBytes(prep.compressed_bytes)} in ${elapsedMs}ms`);
-      this.statsText.textContent = parts.join(' · ');
+      // Compact telemetry pill
+      const metaParts = [`${compactCount(stats.triangles)} tris`];
+      if (prep.metadata.images_count > 0) metaParts.push(`${prep.metadata.images_count} tex`);
+      metaParts.push(cacheHit ? 'cached' : `${elapsedMs}ms`);
+      this.statsPill.textContent = metaParts.join(' · ');
+      this.statsPill.classList.remove('hidden');
 
-      // Animation controls
       if (stats.animations.length > 0) {
         this.animBar.classList.remove('hidden');
         this.animSelect.innerHTML = stats.animations
@@ -364,22 +476,23 @@ class MeshPeekApp {
         this.animBar.classList.add('hidden');
       }
 
-      this.renderFileList();
+      if (this.dirLoaded) this.renderFileList();
       this.setProgress(false);
     } catch (err: any) {
+      if (err?.message === 'Cancelled') return;
       this.setProgress(false);
-      this.showToast(`Load error: ${err?.message || String(err)}`, 4200);
+      this.showToast(`Load error: ${err?.message || String(err)}`, 4000);
     }
   }
 
   private ensureRightViewport(): MeshViewport {
     if (!this.rightView) {
       const rightCanvas = document.getElementById('canvas-right') as HTMLCanvasElement;
-      this.rightView = new MeshViewport(rightCanvas);
+      this.rightView = new MeshViewport(rightCanvas, 1.5);
       this.rightView.setGridVisible(this.gridVisible);
+      this.rightView.setBackdrop(BACKDROPS[this.backdropIdx]);
       this.rightView.applyShading(this.shading);
 
-      // Bidirectional synced camera controls
       this.leftView.controls.addEventListener('change', () => {
         if (this.isSyncingCam || !this.rightView || this.paneRight.classList.contains('hidden')) return;
         this.isSyncingCam = true;
@@ -401,54 +514,59 @@ class MeshPeekApp {
       await this.loadPrimaryMesh(path, 'preview', false);
       return;
     }
+    const seq = ++this.compareSeq;
+    const isCancelled = () => seq !== this.compareSeq;
+
     try {
       this.paneRight.classList.remove('hidden');
       this.labelLeft.classList.remove('hidden');
       const rv = this.ensureRightViewport();
       this.leftView.resize();
       rv.resize();
+      // Reframe left to match narrower split-pane aspect ratio cleanly
+      this.leftView.frameModel();
 
-      this.setProgress(true, `Preparing compare ${path.split('/').pop()}…`, 10);
-      const prep = await this.bridge.prepareMesh(path, 'preview');
-      const bytes = await this.bridge.fetchMeshBytes(prep, (loaded, total, done, count) => {
-        this.setProgress(
-          true,
-          `Streaming compare ${prep.name} (${done}/${count})`,
-          15 + (loaded / Math.max(total, 1)) * 75,
-        );
-      });
-      await rv.loadFromArrayBuffer(bytes, prep.format, false);
+      const { prep, buffer } = await this.fetchOrCache(path, 'preview', isCancelled, 'Compare: ');
+      if (isCancelled()) return;
+
+      this.setProgress(true, `Rendering ${prep.name}…`, 95);
+      await rv.loadFromArrayBuffer(buffer.slice(0), prep.format, false);
+      if (isCancelled()) return;
+
       rv.setCameraState(this.leftView.camera.position, this.leftView.controls.target);
       this.comparePath = prep.path;
-      this.labelRight.textContent = `Compare: ${prep.name}`;
+      this.labelRight.textContent = prep.name;
       this.setProgress(false);
     } catch (err: any) {
+      if (err?.message === 'Cancelled') return;
       this.setProgress(false);
       this.showToast(`Compare error: ${err?.message || String(err)}`, 4000);
     }
   }
 
   private closeCompare(): void {
+    this.compareSeq++;
     this.comparePath = '';
     this.paneRight.classList.add('hidden');
     this.labelLeft.classList.add('hidden');
     this.rightView?.clearModel();
     this.leftView.resize();
+    this.leftView.frameModel();
   }
 
   private startWatchLoop(): void {
-    this.watchTimer = window.setInterval(async () => {
+    window.setInterval(async () => {
       if (!this.watchEnabled || !this.activePath || document.hidden) return;
       try {
         const st = await this.bridge.statFile(this.activePath);
         if (st.exists && st.mtime_ns && st.mtime_ns !== this.activeMtime) {
-          this.showToast(`File updated — hot-reloading ${this.activePrep?.name || ''}…`);
+          this.showToast(`Updated — reloading ${this.activePrep?.name || ''}…`);
           await this.loadPrimaryMesh(this.activePath, this.activeQuality, true);
         }
       } catch {
         // Ignore transient poll errors
       }
-    }, 2200);
+    }, 2500);
   }
 
   private async handleCapture(): Promise<void> {
@@ -465,12 +583,12 @@ class MeshPeekApp {
         cam,
       );
       if (attachedToContext) {
-        this.showToast(`Attached view to next agent message (${snapshot.filename})`, 3400);
+        this.showToast(`View attached to next agent message`, 2800);
       } else {
-        this.showToast(`Saved snapshot: ${snapshot.snapshot_path}`, 3400);
+        this.showToast(`Saved: ${snapshot.filename}`, 2800);
       }
     } catch (err: any) {
-      this.showToast(`Capture failed: ${err?.message || String(err)}`, 3600);
+      this.showToast(`Capture failed: ${err?.message || String(err)}`, 3400);
     }
   }
 }

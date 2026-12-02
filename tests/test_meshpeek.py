@@ -182,12 +182,14 @@ def test_large_multi_10mb_stress_and_chunk_integrity(tmp_path: Path) -> None:
     assert prep_cached["blob_id"] == prep["blob_id"]
     assert dt_cached < 0.5
 
-    # Stream & gunzip original and verify bit-for-bit equality
+    # Stream & gunzip original and verify bit-for-bit equality (with inline chunk 0)
     prep_orig = store.prepare_mesh(str(big_glb), quality="original")
-    buf = bytearray()
-    for i in range(prep_orig["num_chunks"]):
+    assert prep_orig["first_chunk_b64"]
+    assert len(prep_orig["first_chunk_b64"]) < 850_000  # safely below 1 MiB MCP cap
+    buf = bytearray(base64.b64decode(prep_orig["first_chunk_b64"]))
+    for i in range(1, prep_orig["num_chunks"]):
         ch = store.get_chunk(prep_orig["blob_id"], i)
-        assert len(ch["data_b64"]) < 700_000  # safely below 1 MiB MCP cap
+        assert len(ch["data_b64"]) < 850_000
         buf += base64.b64decode(ch["data_b64"])
     assert gzip.decompress(bytes(buf)) == big_glb.read_bytes()
 

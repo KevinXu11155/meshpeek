@@ -237,9 +237,14 @@ def create_mcp_server(
     def app_prepare_mesh(
         path: str,
         quality: str = "preview",
-        max_tex_size: int = 1024,
+        max_tex_size: int = 768,
     ) -> dict[str, Any]:
-        return store.prepare_mesh(path, quality=quality, max_tex_size=max_tex_size)
+        return store.prepare_mesh(
+            path,
+            quality=quality,
+            max_tex_size=max_tex_size,
+            inline_first_chunk=True,
+        )
 
     @mcp.tool(name="app_get_chunk", meta=APP_ONLY_META)
     def app_get_chunk(blob_id: str, chunk_index: int) -> dict[str, Any]:

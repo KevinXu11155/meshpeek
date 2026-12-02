@@ -94,7 +94,7 @@ def _cmd_serve(args: argparse.Namespace) -> None:
                 if parsed.path == "/api/prepare":
                     p = qs.get("path", [""])[0]
                     q = qs.get("quality", ["preview"])[0]
-                    self._send_json(store.prepare_mesh(p, quality=q))
+                    self._send_json(store.prepare_mesh(p, quality=q, inline_first_chunk=False))
                     return
                 if parsed.path == "/api/chunk":
                     blob_id = qs.get("blob_id", [""])[0]

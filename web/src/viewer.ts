@@ -9,6 +9,7 @@ import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.j
 import { InThreadDracoLoader } from './inthread_draco';
 
 export type ShadingMode = 'pbr' | 'clay' | 'normal' | 'wire' | 'uv';
+export type StudioBackdrop = 'obsidian' | 'gallery' | 'neutral';
 
 export interface LoadedSceneStats {
   triangles: number;
@@ -23,7 +24,18 @@ export interface CameraSnapshot {
   shading: ShadingMode;
 }
 
-function createUvCheckerTexture(): THREE.CanvasTexture {
+// Share a single Draco decoder instance across viewports (never init Emscripten twice!)
+let sharedDraco: InThreadDracoLoader | null = null;
+function getSharedDraco(): InThreadDracoLoader {
+  if (!sharedDraco) {
+    sharedDraco = new InThreadDracoLoader();
+  }
+  return sharedDraco;
+}
+
+let sharedUvTex: THREE.CanvasTexture | null = null;
+function getUvCheckerTexture(): THREE.CanvasTexture {
+  if (sharedUvTex) return sharedUvTex;
   const size = 512;
   const cells = 8;
   const step = size / cells;
@@ -38,25 +50,108 @@ function createUvCheckerTexture(): THREE.CanvasTexture {
       const dark = (x + y) % 2 === 0;
       ctx.fillStyle = dark ? '#1f2937' : '#e5e7eb';
       ctx.fillRect(x * step, y * step, step, step);
-
       ctx.strokeStyle = palette[(x + y) % palette.length];
       ctx.lineWidth = 2;
       ctx.strokeRect(x * step + 2, y * step + 2, step - 4, step - 4);
-
       ctx.fillStyle = dark ? '#93c5fd' : '#1e3a8a';
       ctx.font = 'bold 16px monospace';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      const label = `${String.fromCharCode(65 + x)}${y + 1}`;
-      ctx.fillText(label, x * step + step / 2, y * step + step / 2);
+      ctx.fillText(`${String.fromCharCode(65 + x)}${y + 1}`, x * step + step / 2, y * step + step / 2);
     }
   }
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
-  tex.anisotropy = 8;
+  tex.anisotropy = 4;
+  sharedUvTex = tex;
   return tex;
+}
+
+/** Smooth anti-aliased radial-fading studio ground grid (Spline / Blender style). */
+function createRadialStudioGrid(): { mesh: THREE.Mesh; material: THREE.ShaderMaterial } {
+  const geom = new THREE.PlaneGeometry(10, 10, 1, 1);
+  geom.rotateX(-Math.PI / 2);
+  const material = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    uniforms: {
+      uColorMinor: { value: new THREE.Color(0xffffff) },
+      uColorMajor: { value: new THREE.Color(0xffffff) },
+      uOpacityMinor: { value: 0.08 },
+      uOpacityMajor: { value: 0.16 },
+    },
+    vertexShader: `
+      varying vec3 vWorldPos;
+      void main() {
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vWorldPos;
+      uniform vec3 uColorMinor;
+      uniform vec3 uColorMajor;
+      uniform float uOpacityMinor;
+      uniform float uOpacityMajor;
+
+      float gridLine(vec2 coord, float scale) {
+        vec2 c = coord / scale;
+        vec2 grid = abs(fract(c - 0.5) - 0.5) / fwidth(c);
+        float line = min(grid.x, grid.y);
+        return 1.0 - min(line, 1.0);
+      }
+
+      void main() {
+        float dist = length(vWorldPos.xz);
+        float fade = 1.0 - smoothstep(1.3, 4.2, dist);
+        if (fade <= 0.001) discard;
+
+        float minor = gridLine(vWorldPos.xz, 0.25);
+        float major = gridLine(vWorldPos.xz, 1.0);
+
+        float alpha = max(minor * uOpacityMinor, major * uOpacityMajor) * fade;
+        vec3 col = mix(uColorMinor, uColorMajor, major);
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+  });
+  const mesh = new THREE.Mesh(geom, material);
+  mesh.position.y = -0.001;
+  mesh.renderOrder = -2;
+  return { mesh, material };
+}
+
+/** Soft procedural contact shadow grounding the model on the studio floor. */
+function createContactShadow(): THREE.Mesh {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const grad = ctx.createRadialGradient(size / 2, size / 2, 8, size / 2, size / 2, size / 2);
+  grad.addColorStop(0, 'rgba(0, 0, 0, 0.42)');
+  grad.addColorStop(0.55, 'rgba(0, 0, 0, 0.14)');
+  grad.addColorStop(1, 'rgba(0, 0, 0, 0.0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  const geom = new THREE.PlaneGeometry(2.6, 2.6);
+  geom.rotateX(-Math.PI / 2);
+  const mat = new THREE.MeshBasicMaterial({
+    map: tex,
+    transparent: true,
+    depthWrite: false,
+    opacity: 0.75,
+  });
+  const mesh = new THREE.Mesh(geom, mat);
+  mesh.position.y = 0.0005;
+  mesh.renderOrder = -1;
+  mesh.visible = false;
+  return mesh;
 }
 
 export class MeshViewport {
@@ -68,22 +163,22 @@ export class MeshViewport {
 
   private readonly pmrem: THREE.PMREMGenerator;
   private readonly envRT: THREE.WebGLRenderTarget;
-  private readonly grid: THREE.GridHelper;
-  private readonly axes: THREE.AxesHelper;
+  private readonly studioGrid: { mesh: THREE.Mesh; material: THREE.ShaderMaterial };
+  private readonly contactShadow: THREE.Mesh;
   private readonly clock = new THREE.Clock();
 
   private readonly clayMat = new THREE.MeshStandardMaterial({
-    color: 0xd8dce6,
-    roughness: 0.58,
-    metalness: 0.06,
+    color: 0xdadce2,
+    roughness: 0.56,
+    metalness: 0.04,
     side: THREE.DoubleSide,
   });
   private readonly normalMat = new THREE.MeshNormalMaterial({
     side: THREE.DoubleSide,
   });
   private readonly wireBaseMat = new THREE.MeshStandardMaterial({
-    color: 0x161b26,
-    roughness: 0.85,
+    color: 0x151820,
+    roughness: 0.88,
     metalness: 0.05,
     polygonOffset: true,
     polygonOffsetFactor: 1,
@@ -94,30 +189,34 @@ export class MeshViewport {
     color: 0x60a5fa,
     wireframe: true,
     transparent: true,
-    opacity: 0.85,
+    opacity: 0.82,
   });
   private readonly uvMat = new THREE.MeshStandardMaterial({
-    map: createUvCheckerTexture(),
+    map: getUvCheckerTexture(),
     roughness: 0.65,
     metalness: 0.05,
     side: THREE.DoubleSide,
   });
 
   private modelRoot: THREE.Group | null = null;
+  private modelRadius = 1.15;
+  private modelCenter = new THREE.Vector3(0, 0.55, 0);
   private wireOverlayGroup: THREE.Group | null = null;
   private mixer: THREE.AnimationMixer | null = null;
   private clips: THREE.AnimationClip[] = [];
   private activeAction: THREE.AnimationAction | null = null;
   private animPlaying = true;
   private shadingMode: ShadingMode = 'pbr';
+
+  // On-demand render scheduling (0% idle GPU!)
   private rafId = 0;
+  private activeFrames = 0;
+  private isPointerDown = false;
   private resizeObserver: ResizeObserver;
-  private dracoLoader: any = null;
   private onAnimTickCb: ((progress: number) => void) | null = null;
 
-  constructor(canvas: HTMLCanvasElement, dracoLoader?: any) {
+  constructor(canvas: HTMLCanvasElement, maxDpr = 1.75) {
     this.canvas = canvas;
-    this.dracoLoader = dracoLoader || new InThreadDracoLoader();
 
     this.renderer = new THREE.WebGLRenderer({
       canvas,
@@ -126,58 +225,118 @@ export class MeshViewport {
       preserveDrawingBuffer: true,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.toneMappingExposure = 1.06;
 
     this.scene = new THREE.Scene();
 
-    // Procedural Studio IBL (zero external network fetches, CSP safe!)
+    // Procedural Studio IBL (zero network fetch, crisp metallic & clearcoat reflections)
     this.pmrem = new THREE.PMREMGenerator(this.renderer);
     this.envRT = this.pmrem.fromScene(new RoomEnvironment(), 0.04);
     this.scene.environment = this.envRT.texture;
 
-    const keyLight = new THREE.DirectionalLight(0xffffff, 1.35);
-    keyLight.position.set(4, 7, 5);
+    const keyLight = new THREE.DirectionalLight(0xffffff, 1.3);
+    keyLight.position.set(4.5, 7.5, 5.5);
     this.scene.add(keyLight);
 
-    const rimLight = new THREE.DirectionalLight(0xc7dcff, 0.55);
-    rimLight.position.set(-5, 4, -5);
+    const rimLight = new THREE.DirectionalLight(0xdbeafe, 0.48);
+    rimLight.position.set(-5, 4.5, -5);
     this.scene.add(rimLight);
 
-    const hemi = new THREE.HemisphereLight(0xf3f6ff, 0x262a35, 0.35);
+    const hemi = new THREE.HemisphereLight(0xf8fafc, 0x2a2d36, 0.3);
     this.scene.add(hemi);
 
-    this.grid = new THREE.GridHelper(6, 24, 0x4b5563, 0x2a303f);
-    (this.grid.material as THREE.Material).transparent = true;
-    (this.grid.material as THREE.Material).opacity = 0.55;
-    this.scene.add(this.grid);
+    this.studioGrid = createRadialStudioGrid();
+    this.scene.add(this.studioGrid.mesh);
 
-    this.axes = new THREE.AxesHelper(0.75);
-    this.axes.position.set(0, 0.002, 0);
-    this.scene.add(this.axes);
+    this.contactShadow = createContactShadow();
+    this.scene.add(this.contactShadow);
 
-    this.camera = new THREE.PerspectiveCamera(42, 1, 0.01, 200);
-    this.camera.position.set(2.4, 1.8, 2.8);
+    this.camera = new THREE.PerspectiveCamera(40, 1, 0.01, 200);
+    this.camera.position.set(2.4, 1.6, 2.7);
 
     this.controls = new OrbitControls(this.camera, canvas);
     this.controls.enableDamping = true;
-    this.controls.dampingFactor = 0.07;
-    this.controls.target.set(0, 0.7, 0);
+    this.controls.dampingFactor = 0.08;
+    this.controls.target.set(0, 0.55, 0);
     this.controls.maxDistance = 40;
-    this.controls.minDistance = 0.08;
+    this.controls.minDistance = 0.1;
+
+    this.controls.addEventListener('start', () => {
+      this.isPointerDown = true;
+      this.wake(24);
+    });
+    this.controls.addEventListener('end', () => {
+      this.isPointerDown = false;
+      this.wake(32);
+    });
+    this.controls.addEventListener('change', () => {
+      this.wake(18);
+    });
 
     this.resizeObserver = new ResizeObserver(() => this.resize());
     if (canvas.parentElement) {
       this.resizeObserver.observe(canvas.parentElement);
     }
     this.resize();
-    this.startLoop();
+  }
+
+  /** Wake the on-demand render loop for `frames` frames (or continuously while animating). */
+  public wake(frames = 8): void {
+    this.activeFrames = Math.max(this.activeFrames, frames);
+    if (!this.rafId) {
+      this.clock.getDelta();
+      this.rafId = requestAnimationFrame(() => this.tick());
+    }
+  }
+
+  private tick(): void {
+    this.rafId = 0;
+    const dt = Math.min(this.clock.getDelta(), 0.1);
+    const hasAnim = Boolean(this.mixer && this.activeAction && this.animPlaying);
+    if (hasAnim && this.mixer && this.activeAction) {
+      this.mixer.update(dt);
+      const dur = this.activeAction.getClip().duration || 1;
+      this.onAnimTickCb?.((this.activeAction.time % dur) / dur);
+    }
+
+    this.controls.update();
+    this.renderer.render(this.scene, this.camera);
+
+    if (this.activeFrames > 0) this.activeFrames--;
+    if (hasAnim || this.isPointerDown || this.activeFrames > 0) {
+      this.rafId = requestAnimationFrame(() => this.tick());
+    }
   }
 
   public setOnAnimTick(cb: (progress: number) => void): void {
     this.onAnimTickCb = cb;
+  }
+
+  public setBackdrop(backdrop: StudioBackdrop): void {
+    const u = this.studioGrid.material.uniforms;
+    if (backdrop === 'gallery') {
+      u.uColorMinor.value.set(0x0f172a);
+      u.uColorMajor.value.set(0x0f172a);
+      u.uOpacityMinor.value = 0.06;
+      u.uOpacityMajor.value = 0.13;
+      (this.contactShadow.material as THREE.MeshBasicMaterial).opacity = 0.45;
+    } else if (backdrop === 'neutral') {
+      u.uColorMinor.value.set(0xffffff);
+      u.uColorMajor.value.set(0xffffff);
+      u.uOpacityMinor.value = 0.07;
+      u.uOpacityMajor.value = 0.15;
+      (this.contactShadow.material as THREE.MeshBasicMaterial).opacity = 0.65;
+    } else {
+      u.uColorMinor.value.set(0xffffff);
+      u.uColorMajor.value.set(0xffffff);
+      u.uOpacityMinor.value = 0.06;
+      u.uOpacityMajor.value = 0.13;
+      (this.contactShadow.material as THREE.MeshBasicMaterial).opacity = 0.78;
+    }
+    this.wake(2);
   }
 
   public resize(): void {
@@ -188,17 +347,31 @@ export class MeshViewport {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
+    this.wake(2);
   }
 
   public setGridVisible(visible: boolean): void {
-    this.grid.visible = visible;
-    this.axes.visible = visible;
+    this.studioGrid.mesh.visible = visible;
+    this.contactShadow.visible = visible && Boolean(this.modelRoot);
+    this.wake(2);
+  }
+
+  public frameModel(): void {
+    const fovRad = THREE.MathUtils.degToRad(this.camera.fov);
+    const aspect = Math.max(this.camera.aspect, 0.35);
+    const hFovRad = 2 * Math.atan(Math.tan(fovRad / 2) * aspect);
+    const limitingHalfFov = Math.min(fovRad, hFovRad) / 2;
+    const dist = (this.modelRadius / Math.sin(limitingHalfFov)) * 1.18;
+
+    const dir = new THREE.Vector3(0.68, 0.36, 0.76).normalize();
+    this.camera.position.copy(this.modelCenter).addScaledVector(dir, dist);
+    this.controls.target.copy(this.modelCenter);
+    this.controls.update();
+    this.wake(4);
   }
 
   public resetCamera(): void {
-    this.camera.position.set(2.35, 1.65, 2.65);
-    this.controls.target.set(0, 0.65, 0);
-    this.controls.update();
+    this.frameModel();
   }
 
   public getCameraState(): { pos: THREE.Vector3; target: THREE.Vector3 } {
@@ -212,6 +385,7 @@ export class MeshViewport {
     this.camera.position.copy(pos);
     this.controls.target.copy(target);
     this.controls.update();
+    this.wake(2);
   }
 
   public getCameraSnapshot(): CameraSnapshot {
@@ -235,6 +409,7 @@ export class MeshViewport {
     }
     this.clips = [];
     this.activeAction = null;
+    this.contactShadow.visible = false;
 
     if (this.wireOverlayGroup) {
       this.scene.remove(this.wireOverlayGroup);
@@ -255,6 +430,7 @@ export class MeshViewport {
       this.scene.remove(this.modelRoot);
       this.modelRoot = null;
     }
+    this.wake(2);
   }
 
   public async loadFromArrayBuffer(
@@ -265,15 +441,16 @@ export class MeshViewport {
     const savedCam = preserveCamera ? this.getCameraState() : null;
     const fmt = format.toLowerCase();
 
+    // Yield 1 paint frame so progress pill stays animated before synchronous parse
+    await new Promise((r) => requestAnimationFrame(r));
+
     let object: THREE.Object3D;
     let clips: THREE.AnimationClip[] = [];
 
     if (fmt === 'glb' || fmt === 'gltf') {
       const loader = new GLTFLoader();
       loader.setMeshoptDecoder(MeshoptDecoder);
-      if (this.dracoLoader) {
-        loader.setDRACOLoader(this.dracoLoader);
-      }
+      loader.setDRACOLoader(getSharedDraco() as any);
       const gltf = await new Promise<any>((resolve, reject) => {
         loader.parse(buffer, '', resolve, reject);
       });
@@ -281,39 +458,39 @@ export class MeshViewport {
       clips = gltf.animations || [];
     } else if (fmt === 'obj') {
       const text = new TextDecoder().decode(buffer);
-      const loader = new OBJLoader();
-      object = loader.parse(text);
+      object = new OBJLoader().parse(text);
     } else if (fmt === 'ply') {
-      const loader = new PLYLoader();
-      const geom = loader.parse(buffer);
+      const geom = new PLYLoader().parse(buffer);
       geom.computeVertexNormals();
       const hasColors = Boolean(geom.getAttribute('color'));
-      const mat = new THREE.MeshStandardMaterial({
-        color: hasColors ? 0xffffff : 0xcad3e3,
-        vertexColors: hasColors,
-        roughness: 0.55,
-        metalness: 0.08,
-        side: THREE.DoubleSide,
-      });
-      object = new THREE.Mesh(geom, mat);
+      object = new THREE.Mesh(
+        geom,
+        new THREE.MeshStandardMaterial({
+          color: hasColors ? 0xffffff : 0xd1d5db,
+          vertexColors: hasColors,
+          roughness: 0.55,
+          metalness: 0.06,
+          side: THREE.DoubleSide,
+        }),
+      );
     } else if (fmt === 'stl') {
-      const loader = new STLLoader();
-      const geom = loader.parse(buffer);
+      const geom = new STLLoader().parse(buffer);
       geom.computeVertexNormals();
-      const mat = new THREE.MeshStandardMaterial({
-        color: 0xcad3e3,
-        roughness: 0.52,
-        metalness: 0.12,
-        side: THREE.DoubleSide,
-      });
-      object = new THREE.Mesh(geom, mat);
+      object = new THREE.Mesh(
+        geom,
+        new THREE.MeshStandardMaterial({
+          color: 0xd1d5db,
+          roughness: 0.5,
+          metalness: 0.1,
+          side: THREE.DoubleSide,
+        }),
+      );
     } else {
       throw new Error(`Unsupported mesh format: .${fmt}`);
     }
 
     this.clearModel();
 
-    // Normalize bounding box to sit cleanly on y=0 with max extent = 2.0
     const wrapper = new THREE.Group();
     wrapper.add(object);
     wrapper.updateMatrixWorld(true);
@@ -353,6 +530,19 @@ export class MeshViewport {
     this.scene.add(wrapper);
     this.applyShading(this.shadingMode);
 
+    // Compute exact bounding sphere for aspect-aware camera framing + contact shadow scaling
+    const fitted = new THREE.Box3().setFromObject(wrapper);
+    const sphere = new THREE.Sphere();
+    fitted.getBoundingSphere(sphere);
+    this.modelCenter.copy(sphere.center);
+    this.modelRadius = Math.max(sphere.radius, 0.25);
+
+    const fSize = new THREE.Vector3();
+    fitted.getSize(fSize);
+    const shadowSpan = Math.max(fSize.x, fSize.z, 0.8) * 1.45;
+    this.contactShadow.scale.set(shadowSpan / 2.6, 1, shadowSpan / 2.6);
+    this.contactShadow.visible = this.studioGrid.mesh.visible;
+
     // Setup animations if present
     this.clips = clips;
     if (clips.length > 0) {
@@ -363,12 +553,7 @@ export class MeshViewport {
     if (savedCam) {
       this.setCameraState(savedCam.pos, savedCam.target);
     } else {
-      const fittedBox = new THREE.Box3().setFromObject(wrapper);
-      const c = new THREE.Vector3();
-      fittedBox.getCenter(c);
-      this.camera.position.set(c.x + 2.35, c.y + 1.1, c.z + 2.55);
-      this.controls.target.copy(c);
-      this.controls.update();
+      this.frameModel();
     }
 
     return {
@@ -417,6 +602,7 @@ export class MeshViewport {
       this.wireOverlayGroup = overlay;
       this.scene.add(overlay);
     }
+    this.wake(3);
   }
 
   public selectAnimation(index: number, play = true): void {
@@ -426,12 +612,14 @@ export class MeshViewport {
     this.activeAction.reset().play();
     this.animPlaying = play;
     this.activeAction.paused = !play;
+    this.wake(4);
   }
 
   public toggleAnimation(): boolean {
     if (!this.activeAction) return false;
     this.animPlaying = !this.animPlaying;
     this.activeAction.paused = !this.animPlaying;
+    if (this.animPlaying) this.wake(4);
     return this.animPlaying;
   }
 
@@ -442,25 +630,11 @@ export class MeshViewport {
     this.activeAction.paused = true;
     this.activeAction.time = Math.max(0, Math.min(1, fraction)) * dur;
     this.mixer.update(0);
-  }
-
-  private startLoop(): void {
-    const tick = () => {
-      this.rafId = requestAnimationFrame(tick);
-      const dt = Math.min(this.clock.getDelta(), 0.1);
-      if (this.mixer && this.activeAction && this.animPlaying) {
-        this.mixer.update(dt);
-        const dur = this.activeAction.getClip().duration || 1;
-        this.onAnimTickCb?.((this.activeAction.time % dur) / dur);
-      }
-      this.controls.update();
-      this.renderer.render(this.scene, this.camera);
-    };
-    tick();
+    this.wake(2);
   }
 
   public dispose(): void {
-    cancelAnimationFrame(this.rafId);
+    if (this.rafId) cancelAnimationFrame(this.rafId);
     this.resizeObserver.disconnect();
     this.clearModel();
     this.envRT.dispose();
