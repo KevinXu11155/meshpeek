@@ -220,7 +220,7 @@ def test_mcp_stdio_protocol_and_app_resources(tmp_path: Path) -> None:
 
                 read_res = await session.read_resource("ui://meshpeek/app.html")
                 html_text = read_res.contents[0].text
-                assert "<canvas id=\"canvas-left\">" in html_text
+                assert "<canvas id=\"stage-canvas\">" in html_text
                 assert len(html_text.encode("utf-8")) < 10 * 1024 * 1024
 
                 # 2. Verify tools & _meta visibility

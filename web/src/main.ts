@@ -5,7 +5,7 @@ import {
   PrepareResponse,
   ToolPayload,
 } from './bridge';
-import { MeshViewport, ShadingMode, StudioBackdrop } from './viewer';
+import { MeshStage, ShadingMode, StudioBackdrop } from './viewer';
 
 function humanBytes(n: number): string {
   let v = n;
@@ -33,15 +33,13 @@ const BACKDROPS: StudioBackdrop[] = ['obsidian', 'gallery', 'neutral'];
 
 class MeshPeekApp {
   private readonly bridge = new MeshPeekBridge();
-  private readonly leftView: MeshViewport;
-  private rightView: MeshViewport | null = null;
-  private isSyncingCam = false;
+  private readonly stage: MeshStage;
 
   // In-memory LRU cache (keyed by path|mtime|quality) for 0ms re-open
   private readonly memCache = new Map<string, CachedMeshBlob>();
   private readonly maxCacheEntries = 4;
 
-  // Load cancellation counters (prevent duplicate / out-of-order loads)
+  // Load cancellation counters
   private primarySeq = 0;
   private compareSeq = 0;
 
@@ -59,7 +57,6 @@ class MeshPeekApp {
   private watchEnabled = true;
   private gridVisible = true;
   private backdropIdx = 0;
-  private shading: ShadingMode = 'pbr';
 
   // DOM
   private readonly btnFiles = document.getElementById('btn-files')!;
@@ -85,8 +82,8 @@ class MeshPeekApp {
   private readonly btnCapture = document.getElementById('btn-capture')!;
 
   private readonly emptyState = document.getElementById('empty-state')!;
+  private readonly splitDivider = document.getElementById('split-divider')!;
   private readonly labelLeft = document.getElementById('label-left')!;
-  private readonly paneRight = document.getElementById('pane-right')!;
   private readonly labelRight = document.getElementById('label-right')!;
   private readonly btnCloseCompare = document.getElementById('btn-close-compare')!;
 
@@ -104,9 +101,9 @@ class MeshPeekApp {
   private toastTimer: number | null = null;
 
   constructor() {
-    const leftCanvas = document.getElementById('canvas-left') as HTMLCanvasElement;
-    this.leftView = new MeshViewport(leftCanvas, 1.5);
-    this.leftView.setOnAnimTick((frac) => {
+    const canvas = document.getElementById('stage-canvas') as HTMLCanvasElement;
+    this.stage = new MeshStage(canvas);
+    this.stage.setOnAnimTick((frac) => {
       if (document.activeElement !== this.animScrub) {
         this.animScrub.value = frac.toFixed(3);
       }
@@ -180,12 +177,10 @@ class MeshPeekApp {
       const btn = (e.target as HTMLElement).closest('button[data-mode]') as HTMLButtonElement | null;
       if (!btn) return;
       const mode = btn.dataset.mode as ShadingMode;
-      this.shading = mode;
       this.shadingGroup.querySelectorAll('.seg-btn').forEach((el) => {
         el.classList.toggle('active', el === btn);
       });
-      this.leftView.applyShading(mode);
-      this.rightView?.applyShading(mode);
+      this.stage.applyShading(mode);
     });
 
     this.btnOriginal.addEventListener('click', () => {
@@ -202,7 +197,6 @@ class MeshPeekApp {
 
     this.btnRefresh.addEventListener('click', () => {
       if (this.activePath) {
-        // Force bypass cache on manual refresh
         this.memCache.clear();
         void this.loadPrimaryMesh(this.activePath, this.activeQuality, true);
       }
@@ -212,8 +206,7 @@ class MeshPeekApp {
       this.backdropIdx = (this.backdropIdx + 1) % BACKDROPS.length;
       const bd = BACKDROPS[this.backdropIdx];
       document.body.dataset.backdrop = bd;
-      this.leftView.setBackdrop(bd);
-      this.rightView?.setBackdrop(bd);
+      this.stage.setBackdrop(bd);
       const labels: Record<StudioBackdrop, string> = {
         obsidian: 'Obsidian Studio',
         gallery: 'Gallery Light',
@@ -225,41 +218,32 @@ class MeshPeekApp {
     this.btnGrid.addEventListener('click', () => {
       this.gridVisible = !this.gridVisible;
       this.btnGrid.classList.toggle('active', this.gridVisible);
-      this.leftView.setGridVisible(this.gridVisible);
-      this.rightView?.setGridVisible(this.gridVisible);
+      this.stage.setGridVisible(this.gridVisible);
     });
 
-    this.btnReset.addEventListener('click', () => {
-      this.leftView.resetCamera();
-      this.rightView?.resetCamera();
-    });
-
+    this.btnReset.addEventListener('click', () => this.stage.resetCamera());
     this.btnCloseCompare.addEventListener('click', () => this.closeCompare());
     this.btnCapture.addEventListener('click', () => void this.handleCapture());
 
     this.btnAnimPlay.addEventListener('click', () => {
-      const playing = this.leftView.toggleAnimation();
+      const playing = this.stage.toggleAnimation();
       this.btnAnimPlay.textContent = playing ? '⏸' : '▶';
     });
 
     this.animSelect.addEventListener('change', () => {
-      this.leftView.selectAnimation(Number(this.animSelect.value), true);
+      this.stage.selectAnimation(Number(this.animSelect.value), true);
       this.btnAnimPlay.textContent = '⏸';
     });
 
     this.animScrub.addEventListener('input', () => {
-      this.leftView.scrubAnimation(Number(this.animScrub.value));
+      this.stage.scrubAnimation(Number(this.animScrub.value));
       this.btnAnimPlay.textContent = '▶';
     });
 
     window.addEventListener('keydown', (e) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
-      if (e.key.toLowerCase() === 'r') {
-        this.leftView.resetCamera();
-        this.rightView?.resetCamera();
-      } else if (e.key === 'Escape') {
-        this.togglePopover(false);
-      }
+      if (e.key.toLowerCase() === 'r') this.stage.resetCamera();
+      else if (e.key === 'Escape') this.togglePopover(false);
     });
   }
 
@@ -275,7 +259,6 @@ class MeshPeekApp {
     if (initPayload) {
       await this.handlePayload(initPayload);
     } else if (!this.activePath) {
-      // Opened directly from sidebar with empty args
       try {
         await this.loadDirectory('');
       } catch {
@@ -296,7 +279,6 @@ class MeshPeekApp {
     if (payload.path) {
       this.togglePopover(false);
       const sameFile = payload.path === this.activePath;
-      // Load primary mesh FIRST using 100% of the 4 MCP RPC slots
       await this.loadPrimaryMesh(payload.path, payload.quality || 'preview', sameFile);
       if (payload.compare_path) {
         await this.loadCompareMesh(payload.compare_path);
@@ -401,11 +383,7 @@ class MeshPeekApp {
       prep,
       (loaded, total, done, count) => {
         const pct = 18 + (loaded / Math.max(total, 1)) * 72;
-        this.setProgress(
-          true,
-          `${labelPrefix}${prep.name} · ${done}/${count}`,
-          pct,
-        );
+        this.setProgress(true, `${labelPrefix}${prep.name} · ${done}/${count}`, pct);
       },
       isCancelled,
     );
@@ -429,7 +407,7 @@ class MeshPeekApp {
       if (isCancelled()) return;
 
       this.setProgress(true, `Rendering ${prep.name}…`, 94);
-      const stats = await this.leftView.loadFromArrayBuffer(buffer.slice(0), prep.format, preserveCamera);
+      const stats = await this.stage.loadIntoSlot('left', buffer.slice(0), prep.format, preserveCamera);
       if (isCancelled()) return;
       const elapsedMs = Math.round(performance.now() - t0);
 
@@ -444,7 +422,6 @@ class MeshPeekApp {
       this.labelLeft.textContent = prep.name;
       this.labelLeft.classList.toggle('hidden', !this.comparePath);
 
-      // Sleek combined quality pill
       this.btnOriginal.classList.remove('hidden');
       if (prep.effective_quality === 'preview' && prep.optimization.optimized) {
         this.btnOriginal.classList.remove('is-original');
@@ -459,7 +436,6 @@ class MeshPeekApp {
         this.btnOriginal.querySelector('.quality-sep')?.classList.add('hidden');
       }
 
-      // Compact telemetry pill
       const metaParts = [`${compactCount(stats.triangles)} tris`];
       if (prep.metadata.images_count > 0) metaParts.push(`${prep.metadata.images_count} tex`);
       metaParts.push(cacheHit ? 'cached' : `${elapsedMs}ms`);
@@ -485,60 +461,6 @@ class MeshPeekApp {
     }
   }
 
-  private ensureRightViewport(): MeshViewport {
-    if (!this.rightView) {
-      const rightCanvas = document.getElementById('canvas-right') as HTMLCanvasElement;
-      this.rightView = new MeshViewport(rightCanvas, 1.0);
-      this.rightView.setGridVisible(this.gridVisible);
-      this.rightView.setBackdrop(BACKDROPS[this.backdropIdx]);
-      this.rightView.applyShading(this.shading);
-
-      let leftDragging = false;
-      let rightDragging = false;
-
-      this.leftView.controls.addEventListener('start', () => {
-        leftDragging = true;
-        this.rightView?.setDragMode(true);
-      });
-      this.leftView.controls.addEventListener('end', () => {
-        leftDragging = false;
-        window.setTimeout(() => {
-          if (!leftDragging && !rightDragging) {
-            this.rightView?.setDragMode(false);
-            this.rightView?.wake(2);
-          }
-        }, 150);
-      });
-      this.rightView.controls.addEventListener('start', () => {
-        rightDragging = true;
-        this.leftView.setDragMode(true);
-      });
-      this.rightView.controls.addEventListener('end', () => {
-        rightDragging = false;
-        window.setTimeout(() => {
-          if (!leftDragging && !rightDragging) {
-            this.leftView.setDragMode(false);
-            this.leftView.wake(2);
-          }
-        }, 150);
-      });
-
-      this.leftView.controls.addEventListener('change', () => {
-        if (this.isSyncingCam || !this.rightView || this.paneRight.classList.contains('hidden')) return;
-        this.isSyncingCam = true;
-        this.rightView.syncCameraFrom(this.leftView, leftDragging);
-        this.isSyncingCam = false;
-      });
-      this.rightView.controls.addEventListener('change', () => {
-        if (this.isSyncingCam || !this.rightView || this.paneRight.classList.contains('hidden')) return;
-        this.isSyncingCam = true;
-        this.leftView.syncCameraFrom(this.rightView, rightDragging);
-        this.isSyncingCam = false;
-      });
-    }
-    return this.rightView;
-  }
-
   private async loadCompareMesh(path: string): Promise<void> {
     if (!this.activePath) {
       await this.loadPrimaryMesh(path, 'preview', false);
@@ -548,25 +470,22 @@ class MeshPeekApp {
     const isCancelled = () => seq !== this.compareSeq;
 
     try {
-      this.paneRight.classList.remove('hidden');
+      this.splitDivider.classList.remove('hidden');
       this.labelLeft.classList.remove('hidden');
-      const rv = this.ensureRightViewport();
-      // Cap both canvases to 1.0 DPR during dual-pane compare to keep 450k+ tris silky smooth
-      this.leftView.setMaxDpr(1.0);
-      rv.resize();
-      // Reframe left to match narrower split-pane aspect ratio cleanly
-      this.leftView.frameModel();
+      this.labelRight.classList.remove('hidden');
+      this.btnCloseCompare.classList.remove('hidden');
+      this.stage.setCompareActive(true);
 
       const { prep, buffer } = await this.fetchOrCache(path, 'preview', isCancelled, 'Compare: ');
       if (isCancelled()) return;
 
       this.setProgress(true, `Rendering ${prep.name}…`, 95);
-      await rv.loadFromArrayBuffer(buffer.slice(0), prep.format, false);
+      await this.stage.loadIntoSlot('right', buffer.slice(0), prep.format, true);
       if (isCancelled()) return;
 
-      rv.setCameraState(this.leftView.camera.position, this.leftView.controls.target);
       this.comparePath = prep.path;
       this.labelRight.textContent = prep.name;
+      this.stage.frameModel();
       this.setProgress(false);
     } catch (err: any) {
       if (err?.message === 'Cancelled') return;
@@ -578,11 +497,11 @@ class MeshPeekApp {
   private closeCompare(): void {
     this.compareSeq++;
     this.comparePath = '';
-    this.paneRight.classList.add('hidden');
+    this.splitDivider.classList.add('hidden');
     this.labelLeft.classList.add('hidden');
-    this.rightView?.clearModel();
-    this.leftView.setMaxDpr(1.25);
-    this.leftView.frameModel();
+    this.labelRight.classList.add('hidden');
+    this.btnCloseCompare.classList.add('hidden');
+    this.stage.setCompareActive(false);
   }
 
   private startWatchLoop(): void {
@@ -606,8 +525,8 @@ class MeshPeekApp {
       return;
     }
     try {
-      const pngDataUrl = this.leftView.capturePngDataUrl();
-      const cam = this.leftView.getCameraSnapshot();
+      const pngDataUrl = this.stage.capturePngDataUrl();
+      const cam = this.stage.getCameraSnapshot();
       const { snapshot, attachedToContext } = await this.bridge.saveAndAttachSnapshot(
         this.activePath,
         pngDataUrl,

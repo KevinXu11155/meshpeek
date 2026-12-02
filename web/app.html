@@ -7,23 +7,17 @@
   </head>
   <body data-backdrop="obsidian">
     <div id="root">
-      <!-- Full-Bleed 3D Stage -->
-      <main class="stage">
-        <div id="stage-grid" class="stage-grid">
-          <div class="pane" id="pane-left">
-            <canvas id="canvas-left"></canvas>
-            <div class="pane-tag hidden" id="label-left"></div>
-          </div>
-          <div class="pane hidden" id="pane-right">
-            <canvas id="canvas-right"></canvas>
-            <div class="pane-tag" id="label-right"></div>
-            <button id="btn-close-compare" class="pane-close" title="Close Compare">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
-                <path d="M18 6L6 18M6 6l12 12"/>
-              </svg>
-            </button>
-          </div>
-        </div>
+      <!-- Single Full-Bleed Opaque WebGL Stage (Scissor Split-Screen in Compare Mode) -->
+      <main class="stage" id="stage">
+        <canvas id="stage-canvas"></canvas>
+        <div id="split-divider" class="split-divider hidden"></div>
+        <div class="pane-tag left hidden" id="label-left"></div>
+        <div class="pane-tag right hidden" id="label-right"></div>
+        <button id="btn-close-compare" class="pane-close hidden" title="Close Compare">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+            <path d="M18 6L6 18M6 6l12 12"/>
+          </svg>
+        </button>
 
         <!-- Empty State -->
         <div id="empty-state" class="empty-state">
