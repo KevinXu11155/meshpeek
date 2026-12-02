@@ -239,18 +239,51 @@ def inspect_mesh_file(path: str | Path) -> MeshMetadata:
     return meta
 
 
-def _collect_normal_image_indices(gltf: dict[str, Any]) -> set[int]:
+def _classify_image_roles(gltf: dict[str, Any]) -> tuple[set[int], set[int]]:
+    """Return (normal_image_indices, linear_data_image_indices).
+
+    Linear data maps (metallicRoughness, occlusion, emissive, clearcoat, sheen, transmission)
+    must NEVER be compressed with lossy 4:2:0 JPEG, which corrupts independent R/G/B channels
+    and lifts pure-black emissive pixels.
+    """
     textures = gltf.get("textures", [])
+
+    def _tex_to_img(tex_ref: Any) -> int | None:
+        if not isinstance(tex_ref, dict):
+            return None
+        t_idx = tex_ref.get("index")
+        if isinstance(t_idx, int) and 0 <= t_idx < len(textures):
+            src = textures[t_idx].get("source")
+            if isinstance(src, int):
+                return src
+        return None
+
     normal_imgs: set[int] = set()
+    data_imgs: set[int] = set()
+
     for mat in gltf.get("materials", []):
-        nt = mat.get("normalTexture")
-        if isinstance(nt, dict):
-            tex_idx = nt.get("index")
-            if isinstance(tex_idx, int) and 0 <= tex_idx < len(textures):
-                src = textures[tex_idx].get("source")
-                if isinstance(src, int):
-                    normal_imgs.add(src)
-    return normal_imgs
+        ni = _tex_to_img(mat.get("normalTexture"))
+        if ni is not None:
+            normal_imgs.add(ni)
+        pbr = mat.get("pbrMetallicRoughness") or {}
+        for ref in (
+            pbr.get("metallicRoughnessTexture"),
+            mat.get("occlusionTexture"),
+            mat.get("emissiveTexture"),
+        ):
+            di = _tex_to_img(ref)
+            if di is not None:
+                data_imgs.add(di)
+        exts = mat.get("extensions") or {}
+        for ext_val in exts.values():
+            if isinstance(ext_val, dict):
+                for k, v in ext_val.items():
+                    if k.endswith("Texture") and isinstance(v, dict):
+                        di = _tex_to_img(v)
+                        if di is not None:
+                            data_imgs.add(di)
+
+    return normal_imgs, data_imgs
 
 
 def _has_real_alpha(img: Image.Image) -> bool:
@@ -270,8 +303,12 @@ def _transcode_image(
     max_dim: int,
     jpeg_quality: int,
     is_normal: bool,
+    is_data_map: bool,
     normal_quality: int,
 ) -> tuple[bytes, str] | None:
+    # Skip already small images (< 256 KB) to preserve 100% original fidelity
+    if len(raw) < 256 * 1024:
+        return None
     try:
         with Image.open(io.BytesIO(raw)) as img:
             w, h = img.size
@@ -284,9 +321,10 @@ def _transcode_image(
 
             has_alpha = _has_real_alpha(img) and not is_normal
             buf = io.BytesIO()
-            if has_alpha:
-                if img.mode != "RGBA":
-                    img = img.convert("RGBA")
+            # Keep linear PBR data maps (ORM, emissive, clearcoat, occlusion) and alpha maps lossless PNG!
+            if is_data_map or has_alpha:
+                if not needs_resize:
+                    return None
                 img.save(buf, format="PNG", optimize=True, compress_level=6)
                 return buf.getvalue(), "image/png"
             else:
@@ -364,7 +402,7 @@ def optimize_glb_for_preview(
             if isinstance(draco, dict) and isinstance(draco.get("bufferView"), int):
                 non_image_bvs.add(draco["bufferView"])
 
-    normal_imgs = _collect_normal_image_indices(gltf)
+    normal_imgs, data_imgs = _classify_image_roles(gltf)
 
     # Map bufferView index -> replacement bytes
     bv_replacements: dict[int, bytes] = {}
@@ -378,7 +416,7 @@ def optimize_glb_for_preview(
         if isinstance(bv_idx, int) and 0 <= bv_idx < len(buffer_views):
             bv_to_images.setdefault(bv_idx, []).append(idx)
 
-    jobs: list[tuple[int, list[int], bytes, bool]] = []
+    jobs: list[tuple[int, list[int], bytes, bool, bool]] = []
     for bv_idx, img_indices in bv_to_images.items():
         if bv_idx in non_image_bvs:
             continue
@@ -391,15 +429,19 @@ def optimize_glb_for_preview(
         if not old_bytes:
             continue
         is_normal = any(i in normal_imgs for i in img_indices)
-        jobs.append((bv_idx, img_indices, old_bytes, is_normal))
+        is_data = any(i in data_imgs for i in img_indices)
+        jobs.append((bv_idx, img_indices, old_bytes, is_normal, is_data))
 
-    def _run_job(job: tuple[int, list[int], bytes, bool]) -> tuple[int, list[int], int, tuple[bytes, str] | None]:
-        bv_idx, img_indices, old_bytes, is_normal = job
+    def _run_job(
+        job: tuple[int, list[int], bytes, bool, bool],
+    ) -> tuple[int, list[int], int, tuple[bytes, str] | None]:
+        bv_idx, img_indices, old_bytes, is_normal, is_data = job
         res = _transcode_image(
             old_bytes,
             max_dim=max_tex_size,
             jpeg_quality=jpeg_quality,
             is_normal=is_normal,
+            is_data_map=is_data,
             normal_quality=normal_quality,
         )
         return bv_idx, img_indices, len(old_bytes), res

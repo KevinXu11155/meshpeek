@@ -105,7 +105,7 @@ class MeshPeekApp {
 
   constructor() {
     const leftCanvas = document.getElementById('canvas-left') as HTMLCanvasElement;
-    this.leftView = new MeshViewport(leftCanvas, 1.75);
+    this.leftView = new MeshViewport(leftCanvas, 1.5);
     this.leftView.setOnAnimTick((frac) => {
       if (document.activeElement !== this.animScrub) {
         this.animScrub.value = frac.toFixed(3);
@@ -496,13 +496,13 @@ class MeshPeekApp {
       this.leftView.controls.addEventListener('change', () => {
         if (this.isSyncingCam || !this.rightView || this.paneRight.classList.contains('hidden')) return;
         this.isSyncingCam = true;
-        this.rightView.setCameraState(this.leftView.camera.position, this.leftView.controls.target);
+        this.rightView.syncCameraFrom(this.leftView);
         this.isSyncingCam = false;
       });
       this.rightView.controls.addEventListener('change', () => {
         if (this.isSyncingCam || !this.rightView || this.paneRight.classList.contains('hidden')) return;
         this.isSyncingCam = true;
-        this.leftView.setCameraState(this.rightView.camera.position, this.rightView.controls.target);
+        this.leftView.syncCameraFrom(this.rightView);
         this.isSyncingCam = false;
       });
     }

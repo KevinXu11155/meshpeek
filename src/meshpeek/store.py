@@ -173,7 +173,7 @@ class MeshStore:
         }
 
     def _cache_key(self, p: Path, st_mtime_ns: int, st_size: int, quality: str) -> str:
-        raw = f"v1|{p}|{st_mtime_ns}|{st_size}|{quality}".encode("utf-8")
+        raw = f"v2|{p}|{st_mtime_ns}|{st_size}|{quality}".encode("utf-8")
         return hashlib.sha256(raw).hexdigest()[:20]
 
     def _ensure_gzip(self, src_file: Path, gz_file: Path) -> int:

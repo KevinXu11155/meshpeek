@@ -208,45 +208,45 @@ export class MeshViewport {
   private animPlaying = true;
   private shadingMode: ShadingMode = 'pbr';
 
-  // On-demand render scheduling (0% idle GPU!)
+  // On-demand render scheduling (0% idle GPU!) + adaptive drag DPR
   private rafId = 0;
   private activeFrames = 0;
   private isPointerDown = false;
+  private readonly settleDpr: number;
+  private hiDpiTimer: number | null = null;
   private resizeObserver: ResizeObserver;
   private onAnimTickCb: ((progress: number) => void) | null = null;
 
-  constructor(canvas: HTMLCanvasElement, maxDpr = 1.75) {
+  constructor(canvas: HTMLCanvasElement, maxDpr = 1.5) {
     this.canvas = canvas;
+    this.settleDpr = Math.min(window.devicePixelRatio || 1, maxDpr);
 
     this.renderer = new THREE.WebGLRenderer({
       canvas,
       antialias: true,
       alpha: true,
-      preserveDrawingBuffer: true,
+      preserveDrawingBuffer: false,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
+    this.renderer.setPixelRatio(this.settleDpr);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.06;
+    // Khronos PBR Neutral tone mapping preserves true red/green/velvet hues without ACES orange shift
+    this.renderer.toneMapping = THREE.NeutralToneMapping;
+    this.renderer.toneMappingExposure = 1.0;
+    // 16x cheaper KHR_materials_transmission (glass) pass so 100k-tri models stay 60fps
+    this.renderer.transmissionResolutionScale = 0.25;
 
     this.scene = new THREE.Scene();
 
-    // Procedural Studio IBL (zero network fetch, crisp metallic & clearcoat reflections)
+    // Procedural Studio IBL (Khronos-accurate lighting without double-exposure washout)
     this.pmrem = new THREE.PMREMGenerator(this.renderer);
     this.envRT = this.pmrem.fromScene(new RoomEnvironment(), 0.04);
     this.scene.environment = this.envRT.texture;
+    this.scene.environmentIntensity = 0.92;
 
-    const keyLight = new THREE.DirectionalLight(0xffffff, 1.3);
+    const keyLight = new THREE.DirectionalLight(0xffffff, 0.35);
     keyLight.position.set(4.5, 7.5, 5.5);
     this.scene.add(keyLight);
-
-    const rimLight = new THREE.DirectionalLight(0xdbeafe, 0.48);
-    rimLight.position.set(-5, 4.5, -5);
-    this.scene.add(rimLight);
-
-    const hemi = new THREE.HemisphereLight(0xf8fafc, 0x2a2d36, 0.3);
-    this.scene.add(hemi);
 
     this.studioGrid = createRadialStudioGrid();
     this.scene.add(this.studioGrid.mesh);
@@ -259,21 +259,35 @@ export class MeshViewport {
 
     this.controls = new OrbitControls(this.camera, canvas);
     this.controls.enableDamping = true;
-    this.controls.dampingFactor = 0.08;
+    this.controls.dampingFactor = 0.1;
     this.controls.target.set(0, 0.55, 0);
     this.controls.maxDistance = 40;
     this.controls.minDistance = 0.1;
 
     this.controls.addEventListener('start', () => {
       this.isPointerDown = true;
-      this.wake(24);
+      if (this.hiDpiTimer) {
+        window.clearTimeout(this.hiDpiTimer);
+        this.hiDpiTimer = null;
+      }
+      // Drop to 1.0 DPR while actively dragging for locked 60 FPS inside side panes
+      if (this.settleDpr > 1.05) {
+        this.renderer.setPixelRatio(1);
+      }
+      this.wake(16);
     });
     this.controls.addEventListener('end', () => {
       this.isPointerDown = false;
-      this.wake(32);
+      this.wake(24);
+      if (this.settleDpr > 1.05) {
+        this.hiDpiTimer = window.setTimeout(() => {
+          this.renderer.setPixelRatio(this.settleDpr);
+          this.wake(2);
+        }, 180);
+      }
     });
     this.controls.addEventListener('change', () => {
-      this.wake(18);
+      this.wake(12);
     });
 
     this.resizeObserver = new ResizeObserver(() => this.resize());
@@ -281,6 +295,14 @@ export class MeshViewport {
       this.resizeObserver.observe(canvas.parentElement);
     }
     this.resize();
+  }
+
+  /** Sync camera pose from another viewport WITHOUT triggering damping feedback loops. */
+  public syncCameraFrom(other: MeshViewport): void {
+    this.camera.position.copy(other.camera.position);
+    this.camera.quaternion.copy(other.camera.quaternion);
+    this.controls.target.copy(other.controls.target);
+    this.renderer.render(this.scene, this.camera);
   }
 
   /** Wake the on-demand render loop for `frames` frames (or continuously while animating). */
